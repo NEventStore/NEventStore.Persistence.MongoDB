@@ -27,7 +27,7 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests.Issues.Async
         private InMemoryCheckpointGenerator _generator = null!;
         private MongoPersistenceEngine _engine = null!;
         private FindOptions<BsonDocument, BsonDocument> _options = null!;
-        private FilterDefinition<BsonDocument>? _deleteFilter;
+        private FilterDefinition<BsonDocument>? _updateFilter;
         private Task _operation = null!;
         private Exception? _error;
         private bool _pending;
@@ -53,9 +53,9 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests.Issues.Async
             A.CallTo(() => _cursor.MoveNextAsync(_cancellation.Token)).ReturnsLazily(() =>
                 outcome == 3 ? Task.FromCanceled<bool>(_cancellation.Token) :
                 outcome == 4 ? Task.FromException<bool>(_failure) : Task.FromResult(outcome != 1));
-            A.CallTo(() => _collection.DeleteManyAsync(A<FilterDefinition<BsonDocument>>._, _cancellation.Token))
-                .Invokes((FilterDefinition<BsonDocument> filter, CancellationToken token) => _deleteFilter = filter)
-                .Returns(Task.FromResult<DeleteResult>(new DeleteResult.Acknowledged(0)));
+            A.CallTo(() => _collection.UpdateManyAsync(A<FilterDefinition<BsonDocument>>._, A<UpdateDefinition<BsonDocument>>._, A<UpdateOptions>._, _cancellation.Token))
+                .Invokes((FilterDefinition<BsonDocument> filter, UpdateDefinition<BsonDocument> _, UpdateOptions options, CancellationToken token) => _updateFilter = filter)
+                .Returns(Task.FromResult<UpdateResult>(new UpdateResult.Acknowledged(0, 0, null)));
             var database = A.Fake<IMongoDatabase>();
             A.CallTo(() => database.GetCollection<BsonDocument>(A<string>._, A<MongoCollectionSettings>._)).Returns(_collection);
             A.CallTo(() => _collection.WithWriteConcern(A<WriteConcern>._)).Returns(_collection);
@@ -99,17 +99,18 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests.Issues.Async
                 else
                 {
                     var registry = BsonSerializer.SerializerRegistry;
-                    _deleteFilter!.Render(new RenderArgs<BsonDocument>(registry.GetSerializer<BsonDocument>(), registry))
+                    _updateFilter!.Render(new RenderArgs<BsonDocument>(registry.GetSerializer<BsonDocument>(), registry))
                         .Equals(new BsonDocument
                         {
                             { MongoCommitFields.BucketId, MongoSystemBuckets.RecycleBin },
+                            { MongoCommitFields.StreamId, new BsonDocument("$type", (int)BsonType.String) },
                             { MongoCommitFields.CheckpointNumber, new BsonDocument("$lt", outcome == 1 ? 0L : 42L) }
                         }).Should().BeTrue();
                 }
             }
             else
             {
-                _deleteFilter.Should().BeNull("failed checkpoint reads must not delete recycled commits");
+                _updateFilter.Should().BeNull("failed checkpoint reads must not compact recycled commits");
                 if (outcome == 4) _error.Should().BeSameAs(_failure);
                 else
                 {
