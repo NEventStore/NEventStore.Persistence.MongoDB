@@ -115,11 +115,18 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests.Issues
         }
 
         [Fact]
-        public void Cleanup_removes_earlier_legacy_and_new_recycled_documents()
+        public void Cleanup_compacts_earlier_legacy_and_new_recycled_documents()
         {
             var documents = Database.GetCollection<BsonDocument>("Commits").Find(new BsonDocument())
                 .Sort(new BsonDocument(MongoCommitFields.CheckpointNumber, 1)).ToList();
-            documents.Select(document => document[MongoCommitFields.CheckpointNumber].AsInt64).Should().Equal(3L, 5L);
+            documents.Select(document => document[MongoCommitFields.CheckpointNumber].AsInt64).Should().Equal(1L, 2L, 3L, 4L, 5L);
+            foreach (var marker in documents.Where(document => document[MongoCommitFields.StreamId].IsInt64))
+            {
+                marker.ElementCount.Should().Be(3);
+                marker[MongoCommitFields.StreamId].Should().Be(marker[MongoCommitFields.CheckpointNumber]);
+                marker[MongoCommitFields.BucketId].AsString.Should().Be(MongoSystemBuckets.RecycleBin);
+            }
+            documents.Count(document => document[MongoCommitFields.StreamId].IsInt64).Should().Be(3);
         }
 
         [Fact]

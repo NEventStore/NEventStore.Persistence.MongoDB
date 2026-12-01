@@ -43,10 +43,10 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests.Issues
         private Exception? _failure;
         private Exception? _error;
         private Task _operation = null!;
-        private FilterDefinition<BsonDocument>? _deleteFilter;
+        private FilterDefinition<BsonDocument>? _updateFilter;
         private FindOptions<BsonDocument, BsonDocument>? _findOptions;
         private int _findCalls;
-        private int _deleteCalls;
+        private int _updateCalls;
 
         protected override void Context()
         {
@@ -78,14 +78,16 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests.Issues
             A.CallTo(() => _cursor.MoveNext(A<CancellationToken>._)).ReturnsLazily(MoveNext);
             A.CallTo(() => _cursor.MoveNextAsync(_cancellation.Token)).ReturnsLazily(() =>
                 stage == "cursor" ? Task.FromException<bool>(_failure!) : Task.FromResult(outcome != "empty"));
-            A.CallTo(() => _collection.DeleteMany(A<FilterDefinition<BsonDocument>>._, A<CancellationToken>._))
-                .ReturnsLazily((FilterDefinition<BsonDocument> filter, CancellationToken token) =>
+            A.CallTo(() => _collection.UpdateMany(A<FilterDefinition<BsonDocument>>._, A<UpdateDefinition<BsonDocument>>._,
+                A<UpdateOptions>._, A<CancellationToken>._))
+                .ReturnsLazily((FilterDefinition<BsonDocument> filter, UpdateDefinition<BsonDocument> _, UpdateOptions options, CancellationToken token) =>
                 {
-                    async.Should().BeFalse("async cleanup must never perform synchronous deletion");
-                    return Delete(filter);
+                    async.Should().BeFalse("async cleanup must never perform synchronous updates");
+                    return Update(filter);
                 });
-            A.CallTo(() => _collection.DeleteManyAsync(A<FilterDefinition<BsonDocument>>._, _cancellation.Token))
-                .ReturnsLazily((FilterDefinition<BsonDocument> filter, CancellationToken token) => Task.FromResult(Delete(filter)));
+            A.CallTo(() => _collection.UpdateManyAsync(A<FilterDefinition<BsonDocument>>._, A<UpdateDefinition<BsonDocument>>._,
+                A<UpdateOptions>._, _cancellation.Token))
+                .ReturnsLazily((FilterDefinition<BsonDocument> filter, UpdateDefinition<BsonDocument> _, UpdateOptions options, CancellationToken token) => Task.FromResult(Update(filter)));
             var database = A.Fake<IMongoDatabase>();
             A.CallTo(() => database.GetCollection<BsonDocument>(A<string>._, A<MongoCollectionSettings>._)).Returns(_collection);
             A.CallTo(() => _collection.WithWriteConcern(A<WriteConcern>._)).Returns(_collection);
@@ -108,11 +110,11 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests.Issues
             return outcome != "empty";
         }
 
-        private DeleteResult Delete(FilterDefinition<BsonDocument> filter)
+        private UpdateResult Update(FilterDefinition<BsonDocument> filter)
         {
-            _deleteCalls++;
-            _deleteFilter = filter;
-            return new DeleteResult.Acknowledged(0);
+            _updateCalls++;
+            _updateFilter = filter;
+            return new UpdateResult.Acknowledged(0, 0, null);
         }
 
         protected override async Task BecauseAsync()
@@ -152,19 +154,20 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests.Issues
         }
 
         [Fact]
-        public void Should_never_delete_after_a_failed_read_and_preserve_the_cutoff_on_success()
+        public void Should_never_update_after_a_failed_read_and_preserve_the_cutoff_on_success()
         {
             var succeeds = outcome == "success" || outcome == "empty";
-            _deleteCalls.Should().Be(succeeds ? 1 : 0);
+            _updateCalls.Should().Be(succeeds ? 1 : 0);
             if (!succeeds) return;
             var registry = BsonSerializer.SerializerRegistry;
             var args = new RenderArgs<BsonDocument>(registry.GetSerializer<BsonDocument>(), registry);
             _findOptions!.Limit.Should().Be(1);
             _findOptions.Sort.Render(args).Equals(new BsonDocument(MongoCommitFields.CheckpointNumber, -1)).Should().BeTrue();
             _findOptions.Projection.Render(args).Document[MongoCommitFields.CheckpointNumber].AsInt32.Should().Be(1);
-            _deleteFilter!.Render(args).Equals(new BsonDocument
+            _updateFilter!.Render(args).Equals(new BsonDocument
             {
                 { MongoCommitFields.BucketId, MongoSystemBuckets.RecycleBin },
+                { MongoCommitFields.StreamId, new BsonDocument("$type", (int)BsonType.String) },
                 { MongoCommitFields.CheckpointNumber, new BsonDocument("$lt", outcome == "empty" ? 0L : 42L) }
             }).Should().BeTrue();
         }

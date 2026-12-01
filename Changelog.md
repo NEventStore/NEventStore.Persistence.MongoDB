@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Prevent recycle-bin cleanup from releasing checkpoints that a delayed append could reuse. Standalone MongoDB remains supported. Physical deletion without checkpoint reuse is deferred to [#119](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/119). [#117](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/117)
+
+### Breaking Changes
+
+- `EmptyRecycleBin` and `EmptyRecycleBinAsync` now compact eligible recycled commits into three-field checkpoint markers rather than deleting the documents. Markers are internal, contain no original identity or payload, and are not returned by the adapter. The existing strict cutoff is unchanged.
+- Pause recycle-bin cleanup during a mixed-version rollout. Upgrade **all** processes that read or clean the recycle bin before running the new cleanup: older readers cannot interpret the marker shape, and older cleanup can delete the markers and reintroduce checkpoint reuse. Once markers exist, do not roll those operations back to an older adapter. Keep markers intact; do not delete them manually. No eager data migration is needed. This change does not alter `Purge` or `Drop` behavior.
+
 ## 13.0.0
 
 - Updated NEventStore 10.2.1

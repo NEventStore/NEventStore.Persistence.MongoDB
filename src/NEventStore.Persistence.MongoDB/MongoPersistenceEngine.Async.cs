@@ -19,7 +19,7 @@ namespace NEventStore.Persistence.MongoDB
             {
                 var filters = new List<FilterDefinition<BsonDocument>>()
                 {
-                    Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, bucketId),
+                    GetCommitBucketFilter(bucketId),
                     GetStreamReadFilter(bucketId, streamId)
                 };
                 if (minRevision > 0)
@@ -55,7 +55,7 @@ namespace NEventStore.Persistence.MongoDB
 
             return ObserveMongoAsync(legacy =>
             {
-                var query = Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, bucketId);
+                var query = GetCommitBucketFilter(bucketId);
                 if (checkpointToken > 0)
                 {
                     query = Builders<BsonDocument>.Filter.And(
@@ -84,7 +84,7 @@ namespace NEventStore.Persistence.MongoDB
             {
                 var filters = new List<FilterDefinition<BsonDocument>>()
                 {
-                    Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, bucketId)
+                    GetCommitBucketFilter(bucketId)
                 };
                 if (fromCheckpointToken > 0)
                 {
@@ -665,17 +665,16 @@ namespace NEventStore.Persistence.MongoDB
         }
 
         /// <summary>
-        /// Empties the recycle bin.
+        /// Removes eligible recycled payloads while retaining their checkpoint reservations.
         /// </summary>
         public async Task EmptyRecycleBinAsync(CancellationToken cancellationToken)
         {
             await TryMongoAsync<object>(async () =>
             {
                 var lastCheckpointNumber = await GetLastCommittedCheckPointNumberAsync(cancellationToken).ConfigureAwait(false);
-                await PersistedCommits.DeleteManyAsync(Builders<BsonDocument>.Filter.And(
-                    Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, MongoSystemBuckets.RecycleBin),
-                    Builders<BsonDocument>.Filter.Lt(MongoCommitFields.CheckpointNumber, lastCheckpointNumber)
-                ), cancellationToken).ConfigureAwait(false);
+                await PersistedCommits.UpdateManyAsync(
+                    RecycledCommitFilter & Builders<BsonDocument>.Filter.Lt(MongoCommitFields.CheckpointNumber, lastCheckpointNumber),
+                    RetireCheckpoint(), cancellationToken: cancellationToken).ConfigureAwait(false);
             },
             cancellationToken,
             asyncObserver: null);
@@ -690,7 +689,7 @@ namespace NEventStore.Persistence.MongoDB
             {
                 return EnumerateMongoAsync(
                     () => PersistedCommits
-                    .Find(Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, MongoSystemBuckets.RecycleBin))
+                    .Find(RecycledCommitFilter)
                     .Sort(SortByAscendingCheckpointNumber)
                     .ToCursorAsync(cancellationToken),
                     doc => asyncObserver.OnNextAsync(doc.ToCommit(_serializer), cancellationToken),

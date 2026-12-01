@@ -250,6 +250,34 @@ namespace NEventStore.Persistence.MongoDB
             });
         }
 
+        // A retired checkpoint keeps only _id, the reserved bucket, and a numeric StreamId.
+        // StreamId is always a string for real commits and must be unique here to avoid collisions
+        // in the existing compound unique indexes. Reuse _id as its value, without adding a flag.
+        private static readonly FilterDefinition<BsonDocument> RecycledCommitFilter =
+            Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, MongoSystemBuckets.RecycleBin) &
+            Builders<BsonDocument>.Filter.Type(MongoCommitFields.StreamId, BsonType.String);
+
+        private static FilterDefinition<BsonDocument> GetCommitBucketFilter(string bucketId) =>
+            bucketId == MongoSystemBuckets.RecycleBin
+                ? RecycledCommitFilter
+                : Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, bucketId);
+
+        private static UpdateDefinition<BsonDocument> RetireCheckpoint()
+        {
+            // Replace the document in place. The unique checkpoint is never released, and
+            // a whitelist prevents unknown payload or metadata fields from being retained.
+            PipelineDefinition<BsonDocument, BsonDocument> pipeline = new[]
+            {
+                new BsonDocument("$replaceWith", new BsonDocument
+                {
+                    { MongoCommitFields.CheckpointNumber, "$" + MongoCommitFields.CheckpointNumber },
+                    { MongoCommitFields.BucketId, "$" + MongoCommitFields.BucketId },
+                    { MongoCommitFields.StreamId, "$" + MongoCommitFields.CheckpointNumber }
+                })
+            };
+            return Builders<BsonDocument>.Update.Pipeline(pipeline);
+        }
+
         private static FilterDefinition<BsonDocument> GetStreamReadFilter(string bucketId, string streamId)
         {
             var filter = Builders<BsonDocument>.Filter;
@@ -271,7 +299,7 @@ namespace NEventStore.Persistence.MongoDB
             {
                 var filters = new List<FilterDefinition<BsonDocument>>()
                 {
-                    Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, bucketId),
+                    GetCommitBucketFilter(bucketId),
                     GetStreamReadFilter(bucketId, streamId)
                 };
                 if (minRevision > 0)
@@ -304,7 +332,7 @@ namespace NEventStore.Persistence.MongoDB
 
             return TryMongo(() =>
             {
-                var query = Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, bucketId);
+                var query = GetCommitBucketFilter(bucketId);
                 if (startDate != DateTime.MinValue)
                 {
                     query = Builders<BsonDocument>.Filter.And(
@@ -327,7 +355,7 @@ namespace NEventStore.Persistence.MongoDB
 
             return TryMongo(() =>
             {
-                var query = Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, bucketId);
+                var query = GetCommitBucketFilter(bucketId);
                 if (checkpointToken > 0)
                 {
                     query = Builders<BsonDocument>.Filter.And(
@@ -352,7 +380,7 @@ namespace NEventStore.Persistence.MongoDB
             {
                 var filters = new List<FilterDefinition<BsonDocument>>()
                 {
-                    Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, bucketId)
+                    GetCommitBucketFilter(bucketId)
                 };
                 if (fromCheckpointToken > 0)
                 {
@@ -442,7 +470,7 @@ namespace NEventStore.Persistence.MongoDB
             {
                 var filters = new List<FilterDefinition<BsonDocument>>()
                 {
-                    Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, bucketId)
+                    GetCommitBucketFilter(bucketId)
                 };
                 if (startDate > DateTime.MinValue)
                 {
@@ -872,17 +900,16 @@ namespace NEventStore.Persistence.MongoDB
         }
 
         /// <summary>
-        /// Empties the recycle bin.
+        /// Removes eligible recycled payloads while retaining their checkpoint reservations.
         /// </summary>
         public void EmptyRecycleBin()
         {
             TryMongo(() =>
             {
                 var lastCheckpointNumber = GetLastCommittedCheckPointNumber();
-                PersistedCommits.DeleteMany(Builders<BsonDocument>.Filter.And(
-                    Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, MongoSystemBuckets.RecycleBin),
-                    Builders<BsonDocument>.Filter.Lt(MongoCommitFields.CheckpointNumber, lastCheckpointNumber)
-                ));
+                PersistedCommits.UpdateMany(
+                    RecycledCommitFilter & Builders<BsonDocument>.Filter.Lt(MongoCommitFields.CheckpointNumber, lastCheckpointNumber),
+                    RetireCheckpoint());
             });
         }
 
@@ -892,7 +919,7 @@ namespace NEventStore.Persistence.MongoDB
         public IEnumerable<ICommit> GetDeletedCommits()
         {
             return TryMongo(() => EnumerateMongo(PersistedCommits
-                .Find(Builders<BsonDocument>.Filter.Eq(MongoCommitFields.BucketId, MongoSystemBuckets.RecycleBin))
+                .Find(RecycledCommitFilter)
                 .Sort(SortByAscendingCheckpointNumber))
                 .Select(mc => mc.ToCommit(_serializer)));
         }
