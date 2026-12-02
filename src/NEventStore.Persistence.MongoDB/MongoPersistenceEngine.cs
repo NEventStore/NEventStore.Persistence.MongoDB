@@ -5,6 +5,7 @@ using System.Globalization;
 using Microsoft.Extensions.Logging;
 using MongoDB.Bson;
 using MongoDB.Driver;
+using MongoDB.Driver.Core.Servers;
 using NEventStore.Logging;
 using NEventStore.Persistence.MongoDB.Support;
 using NEventStore.Serialization;
@@ -14,7 +15,7 @@ namespace NEventStore.Persistence.MongoDB
     /// <summary>
     /// Represents a persistence engine that uses MongoDB to store commits and snapshots.
     /// </summary>
-    public partial class MongoPersistenceEngine : IPersistStreams
+    public partial class MongoPersistenceEngine : IPersistStreams, ISafeCheckpointPolling
     {
         private static readonly ILogger Logger = LogFactory.BuildLogger(typeof(MongoPersistenceEngine));
         private readonly IDocumentSerializer _serializer;
@@ -27,6 +28,7 @@ namespace NEventStore.Persistence.MongoDB
         private bool _initializing;
         private readonly MongoPersistenceOptions _options;
         private readonly string _systemBucketName;
+        private readonly bool _enableSafeCheckpointPolling;
         private ICheckpointGenerator? _checkpointGenerator;
         private static readonly SortDefinition<BsonDocument> SortByAscendingCheckpointNumber = Builders<BsonDocument>.Sort.Ascending(MongoCommitFields.CheckpointNumber);
         private static readonly SortDefinition<BsonDocument> SortByAscendingStreamRevisionFrom = Builders<BsonDocument>.Sort.Ascending(MongoCommitFields.StreamRevisionFrom);
@@ -46,6 +48,7 @@ namespace NEventStore.Persistence.MongoDB
             _serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _systemBucketName = options.SystemBucketName;
+            _enableSafeCheckpointPolling = options.EnableSafeCheckpointPolling;
 
             // set config options
             var _commitSettings = _options.GetCommitSettings();
@@ -346,6 +349,64 @@ namespace NEventStore.Persistence.MongoDB
                     .Sort(SortByAscendingCheckpointNumber))
                     .Select(x => x.ToCommit(_serializer));
             });
+        }
+
+        /// <inheritdoc/>
+        public bool SupportsSafeCheckpointPolling =>
+            _enableSafeCheckpointPolling
+            // Custom generators (including subclasses) can allocate higher IDs before lower IDs are occupied.
+            && _checkpointGenerator?.GetType() == typeof(AlwaysQueryDbForNextValueCheckpointGenerator)
+            && PersistedCommits.Settings.ReadPreference.ReadPreferenceMode == ReadPreferenceMode.Primary
+            && (PersistedCommits.Settings.ReadConcern.IsServerDefault || PersistedCommits.Settings.ReadConcern.Level == ReadConcernLevel.Local)
+            && PersistedCommits.Settings.WriteConcern.IsAcknowledged
+            && PersistedCommits.Database.Client.Cluster.Description.Servers is [{ Type: ServerType.Standalone }];
+
+        /// <inheritdoc/>
+        /// <exception cref="NotSupportedException">The configuration or bucket does not support safe polling.</exception>
+        public IEnumerable<ICommit> ReadForPolling(long afterCheckpoint, string? bucketId)
+        {
+            RequireSafePolling(bucketId);
+
+            return TryMongo(() =>
+            {
+                // Freeze the observed tip for this poll; subsequent batches must not extend the window.
+                var upperCheckpoint = GetLastCommittedCheckPointNumber();
+                if (upperCheckpoint <= afterCheckpoint)
+                    return Enumerable.Empty<ICommit>();
+
+                return EnumerateMongo(PersistedCommits
+                    .Find(CreateSafePollingFilter(afterCheckpoint, upperCheckpoint, bucketId))
+                    .Sort(SortByAscendingCheckpointNumber))
+                    .Select(doc => doc.ToCommit(_serializer));
+            });
+        }
+
+        /// <summary>Rejects unsafe configurations and bucket scopes without falling back to legacy reads.</summary>
+        /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <exception cref="NotSupportedException">Safe polling is not supported or the recycle bin was requested.</exception>
+        private void RequireSafePolling(string? bucketId)
+        {
+            if (!SupportsSafeCheckpointPolling)
+                throw new NotSupportedException("Safe checkpoint polling requires an opted-in standalone MongoDB engine using the built-in checkpoint generator and primary, acknowledged access.");
+
+            // Recycling moves existing checkpoints into this bucket, so old IDs can become newly eligible.
+            if (bucketId == MongoSystemBuckets.RecycleBin)
+                throw new NotSupportedException("The recycle bin does not support safe checkpoint polling.");
+        }
+
+        /// <summary>Restricts a poll to active commits in its fixed checkpoint window.</summary>
+        /// <param name="afterCheckpoint">The exclusive lower checkpoint bound.</param>
+        /// <param name="upperCheckpoint">The inclusive checkpoint bound captured at the start of the poll.</param>
+        /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <returns>The MongoDB filter for the requested window.</returns>
+        private static FilterDefinition<BsonDocument> CreateSafePollingFilter(long afterCheckpoint, long upperCheckpoint, string? bucketId)
+        {
+            var filter = Builders<BsonDocument>.Filter;
+            var scope = bucketId is null
+                ? filter.Ne(MongoCommitFields.BucketId, MongoSystemBuckets.RecycleBin)
+                : GetCommitBucketFilter(bucketId);
+            return scope & filter.Gt(MongoCommitFields.CheckpointNumber, afterCheckpoint)
+                & filter.Lte(MongoCommitFields.CheckpointNumber, upperCheckpoint);
         }
 
         /// <inheritdoc/>

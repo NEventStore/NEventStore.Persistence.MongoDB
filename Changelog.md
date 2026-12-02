@@ -4,6 +4,8 @@
 
 - Prevent recycle-bin cleanup from releasing checkpoints that a delayed append could reuse. Standalone MongoDB remains supported. Physical deletion without checkpoint reuse is deferred to [#119](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/119). [#117](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/117)
 
+- Add opt-in safe checkpoint polling for qualified standalone MongoDB deployments. Both read paths use a bounded checkpoint window; append behavior and legacy reads are unchanged. [#118](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/118)
+
 ### Breaking Changes
 
 - `EmptyRecycleBin` and `EmptyRecycleBinAsync` now compact eligible recycled commits into three-field checkpoint markers rather than deleting the documents. Markers are internal, contain no original identity or payload, and are not returned by the adapter. The existing strict cutoff is unchanged.
