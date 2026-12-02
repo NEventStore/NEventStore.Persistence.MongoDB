@@ -34,6 +34,7 @@ namespace NEventStore.Persistence.MongoDB
         private readonly bool _usesDefaultCommitWriteConcern;
         private IMongoCollection<BsonDocument> _persistedCommits;
         private ICheckpointGenerator? _checkpointGenerator;
+        private volatile ClusterType _safePollingTopology = ClusterType.Unknown;
         private static readonly WriteConcern ReplicaSetCommitWriteConcern = WriteConcern.WMajority.With(journal: true);
         private static readonly SortDefinition<BsonDocument> SortByAscendingCheckpointNumber = Builders<BsonDocument>.Sort.Ascending(MongoCommitFields.CheckpointNumber);
         private static readonly SortDefinition<BsonDocument> SortByAscendingStreamRevisionFrom = Builders<BsonDocument>.Sort.Ascending(MongoCommitFields.StreamRevisionFrom);
@@ -117,7 +118,12 @@ namespace NEventStore.Persistence.MongoDB
                 try
                 {
                     InitializeStorage();
+                    var safePollingTopology = EvaluateSafePollingTopology();
                     _initialized = true;
+
+                    // Publish the capability only after storage and the allocator are ready.
+                    // Pollers can then read it without taking the initialization lock.
+                    _safePollingTopology = safePollingTopology;
                 }
                 finally
                 {
@@ -399,11 +405,16 @@ namespace NEventStore.Persistence.MongoDB
         }
 
         /// <inheritdoc/>
-        public bool SupportsSafeCheckpointPolling => GetSafePollingTopology() != ClusterType.Unknown;
+        public bool SupportsSafeCheckpointPolling => _safePollingTopology != ClusterType.Unknown;
 
-        /// <summary>Checks whether the configured topology and concerns can provide safe resume checkpoints.</summary>
+        /// <summary>Qualifies the initialized topology and commit settings for safe polling.</summary>
+        /// <remarks>
+        /// A primary election changes the selected server, not the replica-set strategy. The
+        /// driver continues to handle server selection and failures. Rebuild the engine after
+        /// changing the actual deployment type or its safety configuration.
+        /// </remarks>
         /// <returns>The supported topology, or <see cref="ClusterType.Unknown"/> if safe polling is unavailable.</returns>
-        private ClusterType GetSafePollingTopology()
+        private ClusterType EvaluateSafePollingTopology()
         {
             // Custom generators (including subclasses) can allocate higher IDs before lower IDs are occupied.
             if (!_enableSafeCheckpointPolling || _checkpointGenerator?.GetType() != typeof(AlwaysQueryDbForNextValueCheckpointGenerator))
@@ -470,13 +481,13 @@ namespace NEventStore.Persistence.MongoDB
             });
         }
 
-        /// <summary>Rejects unsafe configurations and bucket scopes without falling back to legacy reads.</summary>
+        /// <summary>Checks the cached polling capability and the bucket supplied for this poll.</summary>
         /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
         /// <returns>The topology to use for this poll.</returns>
         /// <exception cref="NotSupportedException">Safe polling is not supported or the recycle bin was requested.</exception>
         private ClusterType RequireSafePolling(string? bucketId)
         {
-            var topology = GetSafePollingTopology();
+            var topology = _safePollingTopology;
             if (topology == ClusterType.Unknown)
                 throw new NotSupportedException("Safe checkpoint polling requires the built-in generator and primary reads. Enable it on a supported standalone server, or use majority reads and journaled majority writes on a replica set.");
 
