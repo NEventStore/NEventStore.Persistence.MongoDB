@@ -359,7 +359,9 @@ namespace NEventStore.Persistence.MongoDB
             && PersistedCommits.Settings.ReadPreference.ReadPreferenceMode == ReadPreferenceMode.Primary
             && (PersistedCommits.Settings.ReadConcern.IsServerDefault || PersistedCommits.Settings.ReadConcern.Level == ReadConcernLevel.Local)
             && PersistedCommits.Settings.WriteConcern.IsAcknowledged
-            && PersistedCommits.Database.Client.Cluster.Description.Servers is [{ Type: ServerType.Standalone }];
+            // Inspect one topology snapshot without a list pattern, which requires System.Index on .NET Framework.
+            && PersistedCommits.Database.Client.Cluster.Description.Servers is { Count: 1 } servers
+            && servers[0].Type == ServerType.Standalone;
 
         /// <inheritdoc/>
         /// <exception cref="NotSupportedException">The configuration or bucket does not support safe polling.</exception>
