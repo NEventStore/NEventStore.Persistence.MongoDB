@@ -133,7 +133,9 @@ namespace NEventStore.Persistence.MongoDB
                         throw new ArgumentException("MongoClient instance was created with a different connection string: hosts and ports should match.");
                     }
                 }
-                else if (clientSettings.Server.Host != builder.Server.Host
+                // Reject a multi-seed URI before using the single-server accessor, which would throw first.
+                else if (builder.Servers.Count() != 1
+                    || clientSettings.Server.Host != builder.Server.Host
                     || clientSettings.Server.Port != builder.Server.Port)
                 {
                     throw new ArgumentException("MongoClient instance was created with a different connection string: host and port should match.");
