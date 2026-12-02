@@ -49,6 +49,32 @@ namespace NEventStore.Persistence.MongoDB
         }
 
         /// <inheritdoc/>
+        /// <exception cref="NotSupportedException">The configuration or bucket does not support safe polling.</exception>
+        public Task ReadForPollingAsync(long afterCheckpoint, string? bucketId, IAsyncObserver<ICommit> observer,
+            CancellationToken cancellationToken = default)
+        {
+            RequireSafePolling(bucketId);
+
+            return ObserveMongoAsync(async legacy =>
+            {
+                // Capture the same fixed tip as the sync read and keep driver failures inside the existing guard.
+                long upperCheckpoint = legacy
+                    ? await GetLastCommittedCheckPointNumberAsync(cancellationToken).ConfigureAwait(false)
+                    : await TryMongoAsync(() => GetLastCommittedCheckPointNumberAsync(cancellationToken), cancellationToken)
+                        .ConfigureAwait(false);
+                if (upperCheckpoint <= afterCheckpoint)
+                    return;
+
+                await EnumerateMongoAsync(
+                    () => PersistedCommits.Find(CreateSafePollingFilter(afterCheckpoint, upperCheckpoint, bucketId))
+                        .Sort(SortByAscendingCheckpointNumber)
+                        .ToCursorAsync(cancellationToken),
+                    doc => observer.OnNextAsync(doc.ToCommit(_serializer), cancellationToken),
+                    legacy, cancellationToken).ConfigureAwait(false);
+            }, observer, cancellationToken);
+        }
+
+        /// <inheritdoc/>
         public Task GetFromAsync(string bucketId, long checkpointToken, IAsyncObserver<ICommit> asyncObserver, CancellationToken cancellationToken = default)
         {
             MongoPersistenceEngineLogMessages.GettingAllCommitsFromBucketAndCheckpoint(Logger, bucketId, checkpointToken);

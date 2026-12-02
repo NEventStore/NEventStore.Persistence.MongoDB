@@ -149,6 +149,17 @@ namespace NEventStore.Persistence.MongoDB
         public ICheckpointGenerator? CheckpointGenerator { get; set; }
 
         /// <summary>
+        /// Gets or sets whether to offer safe checkpoint polling on a supported standalone server.
+        /// </summary>
+        /// <remarks>
+        /// Enable only when every writer uses the built-in database-querying checkpoint generator
+        /// and recycle-bin cleanup preserves checkpoint markers. Destructive maintenance or
+        /// recovery that discards visible commits invalidates saved resume positions.
+        /// </remarks>
+        /// <value><see langword="true"/> to opt in; otherwise, <see langword="false"/>. The default is false.</value>
+        public bool EnableSafeCheckpointPolling { get; set; }
+
+        /// <summary>
         /// The strategy to use when a concurrency exception is detected.
         /// </summary>
         public ConcurrencyExceptionStrategy ConcurrencyStrategy { get; set; }
