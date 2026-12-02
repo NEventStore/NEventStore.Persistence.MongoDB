@@ -23,7 +23,8 @@ namespace NEventStore.Persistence.MongoDB
         public ReadConcern? CommitReadConcern { get; set; }
 
         /// <summary>Gets or sets the write concern for the commits collection.</summary>
-        /// <value>The override, or <see langword="null"/> to keep acknowledged commit writes.</value>
+        /// <remarks>Unacknowledged commit writes are rejected because duplicate-key errors must reach the engine.</remarks>
+        /// <value>An acknowledged concern, or <see langword="null"/> to use the provider's default.</value>
         public WriteConcern? CommitWriteConcern { get; set; }
 
         /// <summary>
@@ -42,10 +43,9 @@ namespace NEventStore.Persistence.MongoDB
         public Action<MongoClientSettings>? ConfigureClientSettingsAction { get; set; }
 
         /// <summary>
-        /// Get the  <see href="http://docs.mongodb.org/manual/core/write-concern/#write-concern">WriteConcern</see> for the commit insert operation.
-        /// Concurrency / duplicate commit detection require a safe mode so level should be at least Acknowledged
+        /// Gets the write concern for commit inserts.
         /// </summary>
-        /// <returns>the write concern for the commit insert operation</returns>
+        /// <returns>An acknowledged write concern so commit retries and concurrency checks can see duplicate-key errors.</returns>
         public virtual WriteConcern GetInsertCommitWriteConcern()
         {
             // Preserve the historical behavior when no commit write concern is selected.

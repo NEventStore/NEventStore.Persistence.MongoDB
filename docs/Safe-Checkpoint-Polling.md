@@ -31,9 +31,12 @@ set) or settings that affect the guarantee.
   collection itself is tracked separately in [#57](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/57).
 
 Explicit `CommitReadPreference`, `CommitReadConcern` and `CommitWriteConcern`
-settings and virtual option overrides take precedence. An incompatible setting
-is honored for legacy operations but disables safe polling. When explicitly
-enabled but unavailable, the engine logs one warning at initialization with the
+settings and virtual option overrides take precedence. The engine rejects an
+unacknowledged commit write concern at construction, even when safe polling is
+off: commit retries and concurrency checks require MongoDB's duplicate-key
+response. Other settings that are incompatible with safe polling are honored for
+legacy operations but disable safe polling. When explicitly enabled but
+unavailable, the engine logs one warning at initialization with the
 first incompatible setting. Direct safe reads include that reason in
 `NotSupportedException`. The core poller never silently falls back; if it rejects
 the capability at startup, check the MongoDB provider's warning. With the opt-in

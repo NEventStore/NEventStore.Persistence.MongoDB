@@ -1,4 +1,5 @@
 #if NUNIT
+using FakeItEasy;
 using FluentAssertions;
 using global::MongoDB.Bson;
 using global::MongoDB.Driver;
@@ -280,6 +281,29 @@ public class Issue118SafePolling
         }
     }
 
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void Unacknowledged_commit_writes_are_rejected_before_collection_setup(bool enableSafePolling, bool useOverride)
+    {
+        MongoPersistenceOptions options = useOverride
+            ? new UnacknowledgedCommitOptions()
+            : new MongoPersistenceOptions { CommitWriteConcern = WriteConcern.Unacknowledged };
+        options.EnableSafeCheckpointPolling = enableSafePolling;
+        var database = A.Fake<IMongoDatabase>();
+
+        Action create = () =>
+        {
+            using var engine = new MongoPersistenceEngine(database, new DocumentObjectSerializer(), options);
+        };
+
+        create.Should().Throw<ArgumentException>()
+            .WithParameterName(nameof(options))
+            .WithMessage("*CommitWriteConcern*GetInsertCommitWriteConcern*");
+        Fake.GetCalls(database).Should().BeEmpty();
+    }
+
     [Test]
     public async Task Unsafe_explicit_settings_do_not_change_legacy_reads()
     {
@@ -369,6 +393,11 @@ public class Issue118SafePolling
         }
 
         public override WriteConcern GetInsertCommitWriteConcern() => WriteConcern.Acknowledged;
+    }
+
+    private sealed class UnacknowledgedCommitOptions : MongoPersistenceOptions
+    {
+        public override WriteConcern GetInsertCommitWriteConcern() => WriteConcern.Unacknowledged;
     }
 
     private sealed class PausedSerializer : IDocumentSerializer, IDisposable
