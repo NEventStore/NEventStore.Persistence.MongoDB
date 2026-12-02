@@ -170,8 +170,9 @@ public class Issue118ReplicaSetFailover
 
     private static MongoPersistenceEngine OpenEngine(IMongoDatabase database, bool safe = true)
     {
-        MongoPersistenceOptions options = safe ? new Issue118SafePolling.MajorityCommitOptions() : new LocalCommitOptions();
-        options.EnableSafeCheckpointPolling = safe;
+        MongoPersistenceOptions options = safe
+            ? new MongoPersistenceOptions().UseReplicaSetSafePolling()
+            : new LocalCommitOptions();
         options.DisableSnapshotSupport = true;
         var engine = new MongoPersistenceEngine(database, new DocumentObjectSerializer(), options);
         engine.Initialize();

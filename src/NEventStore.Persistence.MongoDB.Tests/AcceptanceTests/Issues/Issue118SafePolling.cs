@@ -153,10 +153,9 @@ public class Issue118SafePolling
     private static MongoPersistenceEngine OpenEngine(IMongoDatabase database, IDocumentSerializer? serializer = null,
         ICheckpointGenerator? generator = null, bool enableSafePolling = true)
     {
-        MongoPersistenceOptions options = database.Client.Settings.ReplicaSetName is not null
-            ? new MajorityCommitOptions()
-            : new MongoPersistenceOptions();
-        options.DisableSnapshotSupport = true;
+        var options = new MongoPersistenceOptions { DisableSnapshotSupport = true };
+        if (database.Client.Settings.ReplicaSetName is not null)
+            options.UseReplicaSetSafePolling();
         options.CheckpointGenerator = generator;
         options.EnableSafeCheckpointPolling = enableSafePolling;
         var engine = new MongoPersistenceEngine(database, serializer ?? new DocumentObjectSerializer(), options);
@@ -184,16 +183,62 @@ public class Issue118SafePolling
         return checkpoints.ToArray();
     }
 
-    internal sealed class MajorityCommitOptions : MongoPersistenceOptions
+    [Test]
+    public void Replica_set_opt_in_applies_the_required_commit_settings_to_this_instance_only()
     {
-        public override MongoCollectionSettings GetCommitSettings()
-        {
-            var settings = base.GetCommitSettings();
-            settings.ReadConcern = ReadConcern.Majority;
-            return settings;
-        }
+        var options = new MongoPersistenceOptions();
+        var legacy = new MongoPersistenceOptions();
+        options.UseReplicaSetSafePolling().Should().BeSameAs(options);
 
-        public override WriteConcern GetInsertCommitWriteConcern() => WriteConcern.WMajority.With(journal: true);
+        options.EnableSafeCheckpointPolling.Should().BeTrue();
+        var settings = options.GetCommitSettings();
+        settings.ReadPreference.Should().Be(ReadPreference.Primary);
+        settings.ReadConcern.Should().Be(ReadConcern.Majority);
+        settings.WriteConcern.Should().Be(WriteConcern.WMajority.With(journal: true));
+        options.GetInsertCommitWriteConcern().Should().Be(WriteConcern.WMajority.With(journal: true));
+        legacy.EnableSafeCheckpointPolling.Should().BeFalse();
+        legacy.GetInsertCommitWriteConcern().Should().Be(WriteConcern.Acknowledged);
+    }
+
+    [Test]
+    public void Replica_set_opt_in_preserves_explicit_commit_settings_before_or_after_selection()
+    {
+        var options = new MongoPersistenceOptions { CommitReadPreference = ReadPreference.Nearest };
+        options.UseReplicaSetSafePolling();
+        options.CommitReadConcern = ReadConcern.Local;
+        options.CommitWriteConcern = WriteConcern.W1;
+        options.UseReplicaSetSafePolling();
+
+        options.GetCommitSettings().ReadPreference.Should().Be(ReadPreference.Nearest);
+        options.GetCommitSettings().ReadConcern.Should().Be(ReadConcern.Local);
+        options.GetCommitSettings().WriteConcern.Should().Be(WriteConcern.W1);
+        options.GetInsertCommitWriteConcern().Should().Be(WriteConcern.W1);
+    }
+
+    [Test]
+    public async Task Unsafe_explicit_settings_do_not_change_legacy_reads()
+    {
+        var database = OpenDatabase();
+        try
+        {
+            var options = new MongoPersistenceOptions().UseReplicaSetSafePolling();
+            options.DisableSnapshotSupport = true;
+            options.CommitReadPreference = ReadPreference.Nearest;
+            options.CommitReadConcern = ReadConcern.Local;
+            options.CommitWriteConcern = WriteConcern.W1;
+            using var engine = new MongoPersistenceEngine(database, new DocumentObjectSerializer(), options);
+            engine.Initialize();
+
+            var reader = (ISafeCheckpointPolling)engine;
+            reader.SupportsSafeCheckpointPolling.Should().BeFalse();
+            Func<Task> read = async () => { await Poll(reader, 0, null, false); };
+            await read.Should().ThrowAsync<NotSupportedException>();
+            engine.GetFrom(0L).Should().BeEmpty();
+        }
+        finally
+        {
+            await database.Client.DropDatabaseAsync(database.DatabaseNamespace.DatabaseName);
+        }
     }
 
     private sealed class PausedSerializer : IDocumentSerializer, IDisposable
