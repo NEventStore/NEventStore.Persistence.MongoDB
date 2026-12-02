@@ -30,7 +30,11 @@ namespace NEventStore.Persistence.MongoDB
         private readonly MongoPersistenceOptions _options;
         private readonly string _systemBucketName;
         private readonly bool _enableSafeCheckpointPolling;
+        private readonly bool _usesDefaultCommitReadConcern;
+        private readonly bool _usesDefaultCommitWriteConcern;
+        private IMongoCollection<BsonDocument> _persistedCommits;
         private ICheckpointGenerator? _checkpointGenerator;
+        private static readonly WriteConcern ReplicaSetCommitWriteConcern = WriteConcern.WMajority.With(journal: true);
         private static readonly SortDefinition<BsonDocument> SortByAscendingCheckpointNumber = Builders<BsonDocument>.Sort.Ascending(MongoCommitFields.CheckpointNumber);
         private static readonly SortDefinition<BsonDocument> SortByAscendingStreamRevisionFrom = Builders<BsonDocument>.Sort.Ascending(MongoCommitFields.StreamRevisionFrom);
         private static readonly SortDefinition<BsonDocument> SortByDescendingSnapshotRevision = Builders<BsonDocument>.Sort.Descending(MongoSnapshotFields.FullQualifiedStreamRevision);
@@ -57,8 +61,14 @@ namespace NEventStore.Persistence.MongoDB
             var _streamSettings = _options.GetStreamSettings();
             var _insertCommitWriteConcern = _options.GetInsertCommitWriteConcern();
 
-            // from the docs: IMongoCollection is thread safe and safe to be stored globally
-            PersistedCommits = db.GetCollection<BsonDocument>("Commits", _commitSettings).WithWriteConcern(_insertCommitWriteConcern);
+            // Record the source of the settings before the driver fills in inherited defaults.
+            // A virtual insert concern is authoritative even when it deliberately returns Acknowledged.
+            _usesDefaultCommitReadConcern = _enableSafeCheckpointPolling && _commitSettings.ReadConcern is null;
+            _usesDefaultCommitWriteConcern = _enableSafeCheckpointPolling && options.CommitWriteConcern is null
+                && ((Func<WriteConcern>)options.GetInsertCommitWriteConcern).Method.DeclaringType == typeof(MongoPersistenceOptions);
+
+            // The thread-safe collection handles are local to this engine, not the shared client.
+            _persistedCommits = db.GetCollection<BsonDocument>("Commits", _commitSettings).WithWriteConcern(_insertCommitWriteConcern);
             PersistedStreamHeads = db.GetCollection<BsonDocument>("Streams", _streamSettings);
             PersistedSnapshots = db.GetCollection<BsonDocument>("Snapshots", _snapshotSettings);
         }
@@ -66,7 +76,11 @@ namespace NEventStore.Persistence.MongoDB
         /// <summary>
         /// Gets the collection of commits.
         /// </summary>
-        protected virtual IMongoCollection<BsonDocument> PersistedCommits { get; }
+        /// <remarks>
+        /// The default handle may gain replica-set polling concerns during initialization. A
+        /// derived engine that returns a different handle remains responsible for its concerns.
+        /// </remarks>
+        protected virtual IMongoCollection<BsonDocument> PersistedCommits => _persistedCommits;
 
         /// <summary>
         /// Gets the collection of stream heads.
@@ -247,11 +261,43 @@ namespace NEventStore.Persistence.MongoDB
                     );
                 }
 
+                // Index setup has already discovered the topology. Apply defaults before creating
+                // the allocator so it and the commit operations use the same collection handle.
+                ConfigureSafePollingDefaults();
+
                 _checkpointGenerator = _options.CheckpointGenerator ??
                     new AlwaysQueryDbForNextValueCheckpointGenerator(PersistedCommits);
 
                 // EmptyRecycleBin();
             });
+        }
+
+        /// <summary>Applies the replica-set concerns that an opted-in caller has not configured.</summary>
+        /// <remarks>
+        /// Called under the initialization lock, after the first real MongoDB commands. An extra
+        /// discovery round trip is unnecessary, and the same options instance can be used for
+        /// standalone and replica-set engines without changing that instance. Only the default
+        /// commits handle is replaced; standalone, legacy, and custom handles keep their settings.
+        /// </remarks>
+        private void ConfigureSafePollingDefaults()
+        {
+            if (!_enableSafeCheckpointPolling)
+                return;
+
+            var commits = PersistedCommits;
+            var client = commits.Database.Client;
+            if (!ReferenceEquals(commits, _persistedCommits) || client.Settings.DirectConnection == true
+                || client.Cluster.Description.Type != ClusterType.ReplicaSet)
+                return;
+
+            // MongoDB already defaults to primary reads. Do not mask a different inherited preference
+            // or read concern: an incompatible explicit setting must make the polling capability fail.
+            if (_usesDefaultCommitReadConcern && commits.Settings.ReadConcern.IsServerDefault)
+                commits = commits.WithReadConcern(ReadConcern.Majority);
+            if (_usesDefaultCommitWriteConcern)
+                commits = commits.WithWriteConcern(ReplicaSetCommitWriteConcern);
+
+            _persistedCommits = commits;
         }
 
         // A retired checkpoint keeps only _id, the reserved bucket, and a numeric StreamId.

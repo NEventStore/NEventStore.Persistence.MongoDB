@@ -1,45 +1,40 @@
 # Safe checkpoint polling
 
-Safe polling is opt-in. Configure the adapter for your topology before building
-the persistence engine, then start the NEventStore poller with
-`requireSafePolling: true`. Persist the original checkpoint only after handling
-the commit successfully.
-
-Leave `CheckpointGenerator` unset for **every writer sharing the collection** so
-all use the built-in database-querying allocator. The reader cannot verify how
-other processes allocate checkpoints. Drain in-flight writes before switching
-any writer from a custom generator. The recycle-bin bucket is not a safe
-polling scope because recycling moves existing checkpoints into it.
-
-## Supported deployments
-
-- **Standalone:** Set `MongoPersistenceOptions.EnableSafeCheckpointPolling = true`.
-  Use primary reads with the default or local read concern and acknowledged commit
-  writes. There is no new durability barrier or change to the append path.
-- **Replica set with an unsharded `Commits` collection:** Call
-  `UseReplicaSetSafePolling()` before building the engine. Connect using normal
-  replica-set discovery, not `directConnection=true`. The built-in option enables
-  safe polling and defaults commit operations to primary reads, majority read
-  concern, and journaled majority writes. Each poll uses one causally consistent
-  session for the tip and commit cursor.
-- **Sharded clusters:** not qualified for safe polling. Sharding the `Commits`
-  collection itself is tracked separately in [#57](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/57).
-
-Use the same replica-set option in **every writer** sharing the collection,
-not just in the process running the poller:
+Use the same opt-in for standalone MongoDB and replica sets:
 
 ```csharp
-var options = new MongoPersistenceOptions().UseReplicaSetSafePolling();
+var options = new MongoPersistenceOptions { EnableSafeCheckpointPolling = true };
 ```
 
-`CommitReadPreference`, `CommitReadConcern`, and `CommitWriteConcern` can be set
-before or after calling the helper. It fills in only unset settings. The adapter
-honors the resulting configuration, but refuses safe polling if the effective
-settings are incompatible. It never silently falls back to legacy polling.
+Pass these options before building the engine, then start the NEventStore poller
+with `requireSafePolling: true`. Save the commit's original checkpoint only after
+handling the commit successfully.
 
-If you already supply compatible concerns, you can still set
-`EnableSafeCheckpointPolling = true` directly. Standalone and legacy defaults
-are unchanged unless you select different settings.
+The engine discovers the topology during ordinary index initialization, without
+a separate discovery command. It applies defaults to its own `Commits` handle
+before constructing the allocator; it does not mutate the caller's options or
+shared MongoClient.
+
+- **Standalone:** Keeps the ordinary primary/default-or-local read settings and
+  acknowledged commits. Safe polling doesn't add a journal durability barrier.
+- **Replica set with an unsharded `Commits` collection:** Use normal replica-set
+  discovery, not `directConnection=true`. With no explicit overrides, commits use
+  primary reads, majority read concern and journaled majority writes. Each poll
+  uses the same causally consistent session for its tip and commit cursor.
+- **Sharded clusters:** Safe polling is not supported. Sharding the `Commits`
+  collection itself is tracked separately in [#57](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/57).
+
+Explicit `CommitReadPreference`, `CommitReadConcern` and `CommitWriteConcern`
+settings and virtual option overrides take precedence. An incompatible setting
+is honored for legacy operations but disables safe polling. There is no silent
+fallback when the poller requires safe polling. With the opt-in disabled,
+defaults remain unchanged.
+
+Enable the option on every writer sharing `Commits`, unless all writers already
+have compatible settings. Leave `CheckpointGenerator` unset for all writers to
+use the built-in allocator; the reader cannot verify other processes. Drain
+in-flight writes before switching from a custom generator. The recycle bin
+cannot be polled safely because existing checkpoints can move into it.
 
 Each poll reads a bounded window: greater than the saved checkpoint and no
 greater than the global tip observed at poll start. With the built-in generator,
