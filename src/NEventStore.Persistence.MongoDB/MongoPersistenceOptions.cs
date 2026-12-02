@@ -164,9 +164,12 @@ namespace NEventStore.Persistence.MongoDB
         }
 
         /// <summary>
-        /// This is the instance of the Id Generator I want to use to
-        /// generate checkpoint.
+        /// Gets or sets the checkpoint generator. Leave this unset for safe checkpoint polling.
         /// </summary>
+        /// <remarks>
+        /// A supplied generator still works with legacy operations, but the engine cannot guarantee
+        /// that it reads the same commits with the required settings, even if it is the built-in type.
+        /// </remarks>
         public ICheckpointGenerator? CheckpointGenerator { get; set; }
 
         /// <summary>
@@ -179,9 +182,10 @@ namespace NEventStore.Persistence.MongoDB
         /// have not been explicitly configured. The engine preserves explicit settings, including
         /// virtual option overrides, but does not offer safe polling if the result is incompatible.
         /// Enable this option on every writer sharing the collection, unless those writers already
-        /// use compatible settings. Every writer must use the built-in database-querying checkpoint
-        /// generator, and recycle-bin cleanup must preserve checkpoint markers. Destructive maintenance
-        /// or recovery that discards visible commits invalidates saved resume positions.
+        /// use compatible settings. Leave <see cref="CheckpointGenerator"/> unset on every writer so
+        /// the engine creates the database-querying generator from its commits collection. Recycle-bin
+        /// cleanup must preserve checkpoint markers. Destructive maintenance or recovery that discards
+        /// visible commits invalidates saved resume positions.
         /// </remarks>
         /// <value><see langword="true"/> to opt in; otherwise, <see langword="false"/>. The default is false.</value>
         public bool EnableSafeCheckpointPolling { get; set; }

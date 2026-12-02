@@ -91,6 +91,52 @@ public class Issue118SafePolling
 
     [TestCase(false)]
     [TestCase(true)]
+    public async Task Supplied_database_querying_generator_can_skip_a_delayed_commit_and_cannot_offer_safe_polling(bool useAsync)
+    {
+        var database = OpenDatabase();
+        var otherDatabase = OpenDatabase();
+        using var gate = new PausedSerializer();
+        Task<ICommit?>? pending = null;
+        try
+        {
+            var otherCommits = otherDatabase.GetCollection<BsonDocument>("Commits");
+            await otherCommits.InsertOneAsync(new BsonDocument("_id", 100L));
+            var suppliedGenerator = new AlwaysQueryDbForNextValueCheckpointGenerator(otherCommits);
+            using var seed = OpenEngine(database);
+            using var writer = OpenEngine(database, gate);
+            using var engine = OpenEngine(database, generator: suppliedGenerator);
+
+            (await Append(seed, "seed", Target, useAsync))!.CheckpointToken.Should().Be(1);
+            pending = Task.Run(() => Append(writer, "delayed", Target, useAsync));
+            gate.Entered.Wait(Timeout).Should().BeTrue();
+
+            // The supplied generator picks 101 from the other collection while checkpoint 2 is in flight.
+            (await Append(engine, "visible", Target, useAsync))!.CheckpointToken.Should().Be(101);
+            long saved = engine.GetFrom(1L).Single().CheckpointToken;
+            saved.Should().Be(101);
+            gate.Release.Set();
+            (await pending)!.CheckpointToken.Should().Be(2);
+            engine.GetFrom(saved).Should().BeEmpty();
+
+            var reader = (ISafeCheckpointPolling)engine;
+            reader.SupportsSafeCheckpointPolling.Should().BeFalse();
+            Func<Task> read = async () => { await Poll(reader, 0, null, useAsync); };
+            await read.Should().ThrowAsync<NotSupportedException>().WithMessage("*Leave CheckpointGenerator unset*");
+        }
+        finally
+        {
+            gate.Release.Set();
+            try { if (pending is not null) await pending; }
+            finally
+            {
+                await database.Client.DropDatabaseAsync(database.DatabaseNamespace.DatabaseName);
+                await otherDatabase.Client.DropDatabaseAsync(otherDatabase.DatabaseNamespace.DatabaseName);
+            }
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
     public async Task Recycled_checkpoint_gaps_do_not_block_progress(bool useAsync)
     {
         var database = OpenDatabase();
