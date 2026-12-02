@@ -161,8 +161,8 @@ jobs:
         run: ./scripts/verify-driver-dependencies.ps1 -TestDriverVersion '${{ matrix.driver }}'
 
       - name: Run tests for ${{ matrix.tfm }} with Driver ${{ matrix.driver }}
-        # Both driver lanes execute the same complete acceptance and regression suite.
-        run: dotnet test ./src/NEventStore.Persistence.MongoDB.Tests/NEventStore.Persistence.MongoDB.Core.Tests.csproj -c Release -f ${{ matrix.tfm }} --no-restore -p:MongoDbDriverTestVersion=${{ matrix.driver }} --logger "trx;LogFileName=test-results-${{ matrix.tfm }}-${{ matrix.driver }}-${{ matrix.mongodb }}.trx"
+        # Both driver lanes execute the same standalone suite; elections run in the replica-set job.
+        run: dotnet test ./src/NEventStore.Persistence.MongoDB.Tests/NEventStore.Persistence.MongoDB.Core.Tests.csproj -c Release -f ${{ matrix.tfm }} --no-restore -p:MongoDbDriverTestVersion=${{ matrix.driver }} --filter "TestCategory!=ReplicaSetFailover" --logger "trx;LogFileName=test-results-${{ matrix.tfm }}-${{ matrix.driver }}-${{ matrix.mongodb }}.trx"
 
       - name: Upload test results
         if: ${{ always() }}
@@ -171,4 +171,74 @@ jobs:
           name: test-results-${{ matrix.tfm }}-${{ matrix.driver }}-${{ matrix.mongodb }}
           path: "**/test-results-${{ matrix.tfm }}-${{ matrix.driver }}-${{ matrix.mongodb }}.trx"
           if-no-files-found: error
+          retention-days: 14
+
+  test-replica-set-linux:
+    name: Test (Linux, net10.0, Driver ${{ matrix.driver }}, MongoDB replica set)
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: ["3.0.0", "3.14.0"]
+    env:
+      NEventStore.MongoDB: mongodb://localhost:27117,localhost:27118,localhost:27119/NEventStore?replicaSet=nes118
+      NEventStore.MongoDB.TestReplicaSetFailover: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Start isolated three-member replica set
+        shell: bash
+        run: |
+          for port in 27117 27118 27119; do
+            docker run -d --network host --name "nes118-$port" mongo:7.0.45 \
+              mongod --replSet nes118 --bind_ip 127.0.0.1 --port "$port" \
+              --setParameter enableTestCommands=1 --wiredTigerCacheSizeGB 0.25
+          done
+          for port in 27117 27118 27119; do
+            timeout 45s bash -c 'until docker exec "nes118-$1" mongosh "mongodb://127.0.0.1:$1/?directConnection=true&serverSelectionTimeoutMS=2000" --quiet --eval "db.adminCommand({ping: 1})"; do sleep 1; done' -- "$port"
+          done
+          docker exec nes118-27117 mongosh "mongodb://127.0.0.1:27117/?directConnection=true&serverSelectionTimeoutMS=2000" --quiet --eval '
+            assert.commandWorked(rs.initiate({_id:"nes118",settings:{catchUpTimeoutMillis:0,chainingAllowed:false},members:[
+              {_id:0,host:"localhost:27117"},{_id:1,host:"localhost:27118"},{_id:2,host:"localhost:27119"}]}));'
+          timeout 60s bash -c 'until docker exec nes118-27117 mongosh --quiet "mongodb://localhost:27117,localhost:27118,localhost:27119/?replicaSet=nes118&serverSelectionTimeoutMS=2000" --eval "assert.eq(1, db.hello().isWritablePrimary ? 1 : 0)"; do sleep 1; done'
+
+      - name: Run provider suite and replica-set failover tests
+        run: dotnet test ./src/NEventStore.Persistence.MongoDB.Tests/NEventStore.Persistence.MongoDB.Core.Tests.csproj -c Release -p:TargetFrameworks=net10.0 -p:MongoDbDriverTestVersion=${{ matrix.driver }} --logger "trx;LogFileName=replica-${{ matrix.driver }}.trx"
+
+      - name: Confirm failover tests ran without skips
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          path, = Path("src/NEventStore.Persistence.MongoDB.Tests").rglob("replica-${{ matrix.driver }}.trx")
+          root = ET.parse(path).getroot()
+          definitions = root.findall(".//{*}UnitTest")
+          failover = {
+              test.get("id") for test in definitions
+              if (method := test.find("{*}TestMethod")) is not None
+              and method.get("className", "").endswith(".Issue118ReplicaSetFailover")
+          }
+          results = root.findall(".//{*}UnitTestResult")
+          assert results and all(r.get("outcome") == "Passed" for r in results), "Tests failed or were skipped"
+          assert len(failover) == 4 and failover <= {r.get("testId") for r in results}, "Not all four failover cases ran"
+          PYTHON
+
+      - name: Upload replica-set test results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: test-results-replica-${{ matrix.driver }}
+          path: "**/replica-${{ matrix.driver }}.trx"
+          if-no-files-found: warn
           retention-days: 14

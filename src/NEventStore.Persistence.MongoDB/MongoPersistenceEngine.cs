@@ -5,6 +5,7 @@ using System.Globalization;
 using Microsoft.Extensions.Logging;
 using MongoDB.Bson;
 using MongoDB.Driver;
+using MongoDB.Driver.Core.Clusters;
 using MongoDB.Driver.Core.Servers;
 using NEventStore.Logging;
 using NEventStore.Persistence.MongoDB.Support;
@@ -352,48 +353,106 @@ namespace NEventStore.Persistence.MongoDB
         }
 
         /// <inheritdoc/>
-        public bool SupportsSafeCheckpointPolling =>
-            _enableSafeCheckpointPolling
+        public bool SupportsSafeCheckpointPolling => GetSafePollingTopology() != ClusterType.Unknown;
+
+        /// <summary>Checks whether the configured topology and concerns can provide safe resume checkpoints.</summary>
+        /// <returns>The supported topology, or <see cref="ClusterType.Unknown"/> if safe polling is unavailable.</returns>
+        private ClusterType GetSafePollingTopology()
+        {
             // Custom generators (including subclasses) can allocate higher IDs before lower IDs are occupied.
-            && _checkpointGenerator?.GetType() == typeof(AlwaysQueryDbForNextValueCheckpointGenerator)
-            && PersistedCommits.Settings.ReadPreference.ReadPreferenceMode == ReadPreferenceMode.Primary
-            && (PersistedCommits.Settings.ReadConcern.IsServerDefault || PersistedCommits.Settings.ReadConcern.Level == ReadConcernLevel.Local)
-            && PersistedCommits.Settings.WriteConcern.IsAcknowledged
-            // Inspect one topology snapshot without a list pattern, which requires System.Index on .NET Framework.
-            && PersistedCommits.Database.Client.Cluster.Description.Servers is { Count: 1 } servers
-            && servers[0].Type == ServerType.Standalone;
+            if (!_enableSafeCheckpointPolling || _checkpointGenerator?.GetType() != typeof(AlwaysQueryDbForNextValueCheckpointGenerator))
+                return ClusterType.Unknown;
+
+            var settings = PersistedCommits.Settings;
+            if (settings.ReadPreference.ReadPreferenceMode != ReadPreferenceMode.Primary || !settings.WriteConcern.IsAcknowledged)
+                return ClusterType.Unknown;
+
+            var client = PersistedCommits.Database.Client;
+            var topology = client.Cluster.Description;
+            if (topology.Servers.Count == 1 && topology.Servers[0].Type == ServerType.Standalone)
+                return settings.ReadConcern.IsServerDefault || settings.ReadConcern.Level == ReadConcernLevel.Local
+                    ? ClusterType.Standalone : ClusterType.Unknown;
+
+            // Do not publish a cursor based on a write that can disappear during an ordinary election.
+            // An explicit journal requirement avoids relying on the replica set's default for majority writes.
+            if (topology.Type == ClusterType.ReplicaSet && client.Settings.DirectConnection != true
+                && settings.ReadConcern.Level == ReadConcernLevel.Majority
+                && settings.WriteConcern.Journal == true && Equals(settings.WriteConcern.W, WriteConcern.WMajority.W))
+                return ClusterType.ReplicaSet;
+
+            return ClusterType.Unknown;
+        }
 
         /// <inheritdoc/>
         /// <exception cref="NotSupportedException">The configuration or bucket does not support safe polling.</exception>
         public IEnumerable<ICommit> ReadForPolling(long afterCheckpoint, string? bucketId)
         {
-            RequireSafePolling(bucketId);
+            return RequireSafePolling(bucketId) == ClusterType.ReplicaSet
+                ? ReadReplicaSetPollingWindow(afterCheckpoint, bucketId)
+                : ReadPollingWindow(afterCheckpoint, bucketId, session: null).Select(doc => doc.ToCommit(_serializer));
+        }
 
+        /// <summary>Reads one replica-set window in a causally consistent session.</summary>
+        /// <param name="afterCheckpoint">The exclusive lower checkpoint bound.</param>
+        /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <returns>The commits in the polling window.</returns>
+        private IEnumerable<ICommit> ReadReplicaSetPollingWindow(long afterCheckpoint, string? bucketId)
+        {
+            // Keep the session alive until the cursor is disposed. A new primary must not serve a
+            // view older than the one used to capture the bound.
+            using var session = TryMongo(() => PersistedCommits.Database.Client.StartSession(
+                new ClientSessionOptions { CausalConsistency = true }));
+            foreach (var doc in ReadPollingWindow(afterCheckpoint, bucketId, session))
+                yield return doc.ToCommit(_serializer);
+        }
+
+        /// <summary>Streams one bounded polling window using the requested session.</summary>
+        /// <param name="afterCheckpoint">The exclusive lower checkpoint bound.</param>
+        /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <param name="session">The replica-set session, or <see langword="null"/> for a standalone poll.</param>
+        /// <returns>The stored documents in the polling window.</returns>
+        private IEnumerable<BsonDocument> ReadPollingWindow(long afterCheckpoint, string? bucketId, IClientSessionHandle? session)
+        {
             return TryMongo(() =>
             {
                 // Freeze the observed tip for this poll; subsequent batches must not extend the window.
-                var upperCheckpoint = GetLastCommittedCheckPointNumber();
+                var upperCheckpoint = GetLastCommittedCheckPointNumber(session);
                 if (upperCheckpoint <= afterCheckpoint)
-                    return Enumerable.Empty<ICommit>();
+                    return Enumerable.Empty<BsonDocument>();
 
-                return EnumerateMongo(PersistedCommits
-                    .Find(CreateSafePollingFilter(afterCheckpoint, upperCheckpoint, bucketId))
-                    .Sort(SortByAscendingCheckpointNumber))
-                    .Select(doc => doc.ToCommit(_serializer));
+                return EnumerateMongo(FindPollingWindow(afterCheckpoint, upperCheckpoint, bucketId, session));
             });
         }
 
         /// <summary>Rejects unsafe configurations and bucket scopes without falling back to legacy reads.</summary>
         /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <returns>The topology to use for this poll.</returns>
         /// <exception cref="NotSupportedException">Safe polling is not supported or the recycle bin was requested.</exception>
-        private void RequireSafePolling(string? bucketId)
+        private ClusterType RequireSafePolling(string? bucketId)
         {
-            if (!SupportsSafeCheckpointPolling)
-                throw new NotSupportedException("Safe checkpoint polling requires an opted-in standalone MongoDB engine using the built-in checkpoint generator and primary, acknowledged access.");
+            var topology = GetSafePollingTopology();
+            if (topology == ClusterType.Unknown)
+                throw new NotSupportedException("Safe checkpoint polling requires the built-in generator and primary reads. Enable it on a supported standalone server, or use majority reads and journaled majority writes on a replica set.");
 
             // Recycling moves existing checkpoints into this bucket, so old IDs can become newly eligible.
             if (bucketId == MongoSystemBuckets.RecycleBin)
                 throw new NotSupportedException("The recycle bin does not support safe checkpoint polling.");
+
+            return topology;
+        }
+
+        /// <summary>Builds the ordered cursor query for a captured polling window.</summary>
+        /// <param name="afterCheckpoint">The exclusive lower checkpoint bound.</param>
+        /// <param name="upperCheckpoint">The inclusive checkpoint bound captured at the start of the poll.</param>
+        /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <param name="session">The replica-set session, or <see langword="null"/> for a standalone poll.</param>
+        /// <returns>The sorted find operation for the polling window.</returns>
+        private IFindFluent<BsonDocument, BsonDocument> FindPollingWindow(long afterCheckpoint, long upperCheckpoint,
+            string? bucketId, IClientSessionHandle? session)
+        {
+            var query = CreateSafePollingFilter(afterCheckpoint, upperCheckpoint, bucketId);
+            return (session is null ? PersistedCommits.Find(query) : PersistedCommits.Find(session, query))
+                .Sort(SortByAscendingCheckpointNumber);
         }
 
         /// <summary>Restricts a poll to active commits in its fixed checkpoint window.</summary>
@@ -945,7 +1004,10 @@ namespace NEventStore.Persistence.MongoDB
             };
         }
 
-        private Int64 GetLastCommittedCheckPointNumber()
+        /// <summary>Reads the greatest visible checkpoint, including retained recycle-bin markers.</summary>
+        /// <param name="session">The polling session, or <see langword="null"/> for a regular read.</param>
+        /// <returns>The greatest checkpoint, or zero when no checkpoints exist.</returns>
+        private Int64 GetLastCommittedCheckPointNumber(IClientSessionHandle? session = null)
         {
             var filter = Builders<BsonDocument>.Filter.Empty;
             var findOptions = new FindOptions<BsonDocument, BsonDocument>()
@@ -955,9 +1017,10 @@ namespace NEventStore.Persistence.MongoDB
                 Sort = Builders<BsonDocument>.Sort.Descending(MongoCommitFields.CheckpointNumber)
             };
 
-            var max = PersistedCommits
-               .FindSync(filter, findOptions)
-               .FirstOrDefault();
+            // The replica-set tip and cursor must share the same causal history.
+            var max = (session is null
+                ? PersistedCommits.FindSync(filter, findOptions)
+                : PersistedCommits.FindSync(session, filter, findOptions)).FirstOrDefault();
 
             return max?[MongoCommitFields.CheckpointNumber].AsInt64 ?? 0L;
         }

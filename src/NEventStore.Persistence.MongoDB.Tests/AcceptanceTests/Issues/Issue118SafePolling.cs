@@ -153,12 +153,13 @@ public class Issue118SafePolling
     private static MongoPersistenceEngine OpenEngine(IMongoDatabase database, IDocumentSerializer? serializer = null,
         ICheckpointGenerator? generator = null, bool enableSafePolling = true)
     {
-        var engine = new MongoPersistenceEngine(database, serializer ?? new DocumentObjectSerializer(), new MongoPersistenceOptions
-        {
-            DisableSnapshotSupport = true,
-            CheckpointGenerator = generator,
-            EnableSafeCheckpointPolling = enableSafePolling
-        });
+        MongoPersistenceOptions options = database.Client.Settings.ReplicaSetName is not null
+            ? new MajorityCommitOptions()
+            : new MongoPersistenceOptions();
+        options.DisableSnapshotSupport = true;
+        options.CheckpointGenerator = generator;
+        options.EnableSafeCheckpointPolling = enableSafePolling;
+        var engine = new MongoPersistenceEngine(database, serializer ?? new DocumentObjectSerializer(), options);
         engine.Initialize();
         return engine;
     }
@@ -181,6 +182,18 @@ public class Issue118SafePolling
         }, (error, _) => Task.FromException(error));
         await reader.ReadForPollingAsync(after, bucket, observer);
         return checkpoints.ToArray();
+    }
+
+    internal sealed class MajorityCommitOptions : MongoPersistenceOptions
+    {
+        public override MongoCollectionSettings GetCommitSettings()
+        {
+            var settings = base.GetCommitSettings();
+            settings.ReadConcern = ReadConcern.Majority;
+            return settings;
+        }
+
+        public override WriteConcern GetInsertCommitWriteConcern() => WriteConcern.WMajority.With(journal: true);
     }
 
     private sealed class PausedSerializer : IDocumentSerializer, IDisposable
