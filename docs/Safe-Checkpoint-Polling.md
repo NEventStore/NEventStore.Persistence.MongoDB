@@ -32,9 +32,18 @@ set) or settings that affect the guarantee.
 
 Explicit `CommitReadPreference`, `CommitReadConcern` and `CommitWriteConcern`
 settings and virtual option overrides take precedence. An incompatible setting
-is honored for legacy operations but disables safe polling. There is no silent
-fallback when the poller requires safe polling. With the opt-in disabled,
-defaults remain unchanged.
+is honored for legacy operations but disables safe polling. When explicitly
+enabled but unavailable, the engine logs one warning at initialization with the
+first incompatible setting. Direct safe reads include that reason in
+`NotSupportedException`. The core poller never silently falls back; if it rejects
+the capability at startup, check the MongoDB provider's warning. With the opt-in
+disabled, defaults remain unchanged.
+
+Read settings can also be inherited from the MongoDB URI. Commit writes are
+different: the adapter sets the concern on the `Commits` handle. Use
+`CommitWriteConcern` (or its existing virtual override) for options such as a
+custom write-concern timeout; URI-level `w`, `journal` and `wtimeoutMS` do not
+override it.
 
 Enable the option on every writer sharing `Commits`, unless all writers already
 have compatible settings. Leave `CheckpointGenerator` unset for all writers to

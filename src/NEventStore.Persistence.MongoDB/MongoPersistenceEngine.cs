@@ -35,6 +35,7 @@ namespace NEventStore.Persistence.MongoDB
         private IMongoCollection<BsonDocument> _persistedCommits;
         private ICheckpointGenerator? _checkpointGenerator;
         private volatile ClusterType _safePollingTopology = ClusterType.Unknown;
+        private string _safePollingUnavailableReason = "The engine has not finished initialization.";
         private static readonly WriteConcern ReplicaSetCommitWriteConcern = WriteConcern.WMajority.With(journal: true);
         private static readonly SortDefinition<BsonDocument> SortByAscendingCheckpointNumber = Builders<BsonDocument>.Sort.Ascending(MongoCommitFields.CheckpointNumber);
         private static readonly SortDefinition<BsonDocument> SortByAscendingStreamRevisionFrom = Builders<BsonDocument>.Sort.Ascending(MongoCommitFields.StreamRevisionFrom);
@@ -118,11 +119,18 @@ namespace NEventStore.Persistence.MongoDB
                 try
                 {
                     InitializeStorage();
-                    var safePollingTopology = EvaluateSafePollingTopology();
+                    var (safePollingTopology, unavailableReason) = EvaluateSafePollingTopology();
+
+                    // An explicit opt-in deserves an actionable startup warning, even when callers
+                    // only see a false capability through a wrapper. Legacy operations remain available.
+                    if (_enableSafeCheckpointPolling && unavailableReason is not null)
+                        MongoPersistenceEngineLogMessages.SafePollingUnavailable(Logger, unavailableReason);
+
+                    _safePollingUnavailableReason = unavailableReason ?? string.Empty;
                     _initialized = true;
 
-                    // Publish the capability only after storage and the allocator are ready.
-                    // Pollers can then read it without taking the initialization lock.
+                    // Publish the result and diagnostic reason after storage and the allocator are ready.
+                    // Pollers can read them without taking the initialization lock or repeating warnings.
                     _safePollingTopology = safePollingTopology;
                 }
                 finally
@@ -413,31 +421,42 @@ namespace NEventStore.Persistence.MongoDB
         /// driver continues to handle server selection and failures. Rebuild the engine after
         /// changing the actual deployment type or its safety configuration.
         /// </remarks>
-        /// <returns>The supported topology, or <see cref="ClusterType.Unknown"/> if safe polling is unavailable.</returns>
-        private ClusterType EvaluateSafePollingTopology()
+        /// <returns>The supported topology, or <see cref="ClusterType.Unknown"/> and the reason it is unavailable.</returns>
+        private (ClusterType Topology, string? UnavailableReason) EvaluateSafePollingTopology()
         {
+            if (!_enableSafeCheckpointPolling)
+                return (ClusterType.Unknown, "EnableSafeCheckpointPolling is false.");
+
             // Custom generators (including subclasses) can allocate higher IDs before lower IDs are occupied.
-            if (!_enableSafeCheckpointPolling || _checkpointGenerator?.GetType() != typeof(AlwaysQueryDbForNextValueCheckpointGenerator))
-                return ClusterType.Unknown;
+            if (_checkpointGenerator?.GetType() != typeof(AlwaysQueryDbForNextValueCheckpointGenerator))
+                return (ClusterType.Unknown, "Safe polling requires the built-in database-querying checkpoint generator. Leave CheckpointGenerator unset.");
 
             var settings = PersistedCommits.Settings;
-            if (settings.ReadPreference.ReadPreferenceMode != ReadPreferenceMode.Primary || !settings.WriteConcern.IsAcknowledged)
-                return ClusterType.Unknown;
+            if (settings.ReadPreference.ReadPreferenceMode != ReadPreferenceMode.Primary)
+                return (ClusterType.Unknown, "The Commits collection must use ReadPreference.Primary.");
+            if (!settings.WriteConcern.IsAcknowledged)
+                return (ClusterType.Unknown, "The Commits collection must use acknowledged writes.");
 
             var client = PersistedCommits.Database.Client;
             var topology = client.Cluster.Description;
             if (topology.Servers.Count == 1 && topology.Servers[0].Type == ServerType.Standalone)
                 return settings.ReadConcern.IsServerDefault || settings.ReadConcern.Level == ReadConcernLevel.Local
-                    ? ClusterType.Standalone : ClusterType.Unknown;
+                    ? (ClusterType.Standalone, null)
+                    : (ClusterType.Unknown, "Standalone safe polling requires the default or local read concern.");
+
+            if (topology.Type != ClusterType.ReplicaSet)
+                return (ClusterType.Unknown, $"The detected topology ({topology.Type}) is not supported. Use standalone MongoDB or a replica set.");
+            if (client.Settings.DirectConnection == true)
+                return (ClusterType.Unknown, "Replica-set safe polling requires replica-set discovery; remove directConnection=true.");
+            if (settings.ReadConcern.Level != ReadConcernLevel.Majority)
+                return (ClusterType.Unknown, "Replica-set safe polling requires ReadConcern.Majority.");
 
             // Do not publish a cursor based on a write that can disappear during an ordinary election.
             // An explicit journal requirement avoids relying on the replica set's default for majority writes.
-            if (topology.Type == ClusterType.ReplicaSet && client.Settings.DirectConnection != true
-                && settings.ReadConcern.Level == ReadConcernLevel.Majority
-                && settings.WriteConcern.Journal == true && Equals(settings.WriteConcern.W, WriteConcern.WMajority.W))
-                return ClusterType.ReplicaSet;
+            if (settings.WriteConcern.Journal != true || !Equals(settings.WriteConcern.W, WriteConcern.WMajority.W))
+                return (ClusterType.Unknown, "Replica-set safe polling requires journaled majority commit writes (w:majority, j:true).");
 
-            return ClusterType.Unknown;
+            return (ClusterType.ReplicaSet, null);
         }
 
         /// <inheritdoc/>
@@ -489,7 +508,7 @@ namespace NEventStore.Persistence.MongoDB
         {
             var topology = _safePollingTopology;
             if (topology == ClusterType.Unknown)
-                throw new NotSupportedException("Safe checkpoint polling requires the built-in generator and primary reads. Enable it on a supported standalone server, or use majority reads and journaled majority writes on a replica set.");
+                throw new NotSupportedException($"Safe checkpoint polling is unavailable: {_safePollingUnavailableReason}");
 
             // Recycling moves existing checkpoints into this bucket, so old IDs can become newly eligible.
             if (bucketId == MongoSystemBuckets.RecycleBin)
