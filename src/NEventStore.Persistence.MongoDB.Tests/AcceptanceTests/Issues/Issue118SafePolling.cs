@@ -79,7 +79,7 @@ public class Issue118SafePolling
             var reader = (ISafeCheckpointPolling)engine;
             reader.SupportsSafeCheckpointPolling.Should().BeFalse();
             Func<Task> read = async () => { await Poll(reader, 0, null, useAsync); };
-            await read.Should().ThrowAsync<NotSupportedException>();
+            await read.Should().ThrowAsync<NotSupportedException>().WithMessage("*built-in database-querying checkpoint generator*");
         }
         finally
         {
@@ -257,7 +257,7 @@ public class Issue118SafePolling
             var reader = (ISafeCheckpointPolling)engine;
             reader.SupportsSafeCheckpointPolling.Should().BeFalse();
             Func<Task> read = async () => { await Poll(reader, 0, null, false); };
-            await read.Should().ThrowAsync<NotSupportedException>();
+            await read.Should().ThrowAsync<NotSupportedException>().WithMessage("*ReadPreference.Primary*");
             engine.GetFrom(0L).Should().BeEmpty();
         }
         finally

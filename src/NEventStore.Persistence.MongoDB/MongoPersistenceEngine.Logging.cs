@@ -90,5 +90,11 @@ namespace NEventStore.Persistence.MongoDB
 
         [LoggerMessage(EventId = 1027, Level = LogLevel.Warning, Message = "Task was cancelled.")]
         internal static partial void TaskWasCancelled(ILogger logger, Exception exception);
+
+        /// <summary>Reports why an opted-in engine could not offer safe polling.</summary>
+        /// <param name="logger">The persistence engine logger.</param>
+        /// <param name="reason">The first incompatible setting or topology.</param>
+        [LoggerMessage(EventId = 1028, Level = LogLevel.Warning, Message = "Safe checkpoint polling is unavailable: {Reason}")]
+        internal static partial void SafePollingUnavailable(ILogger logger, string reason);
     }
 }
