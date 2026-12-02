@@ -46,10 +46,13 @@ custom write-concern timeout; URI-level `w`, `journal` and `wtimeoutMS` do not
 override it.
 
 Enable the option on every writer sharing `Commits`, unless all writers already
-have compatible settings. Leave `CheckpointGenerator` unset for all writers to
-use the built-in allocator; the reader cannot verify other processes. Drain
-in-flight writes before switching from a custom generator. The recycle bin
-cannot be polled safely because existing checkpoints can move into it.
+have compatible settings. Leave `CheckpointGenerator` unset on every writer so
+the engine builds the allocator from its own commits collection and read
+settings. Supplying a generator, even one of the built-in type, disables safe
+polling on that engine but does not change legacy operations. The polling engine
+cannot verify the settings of other writers. Drain in-flight writes before
+switching generators. The recycle bin cannot be polled safely because existing
+checkpoints can move into it.
 
 Each poll reads a bounded window: greater than the saved checkpoint and no
 greater than the global tip observed at poll start. With the built-in generator,

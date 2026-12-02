@@ -34,6 +34,7 @@ namespace NEventStore.Persistence.MongoDB
         private readonly bool _usesDefaultCommitWriteConcern;
         private IMongoCollection<BsonDocument> _persistedCommits;
         private ICheckpointGenerator? _checkpointGenerator;
+        private bool _usesEngineCreatedCheckpointGenerator;
         private volatile ClusterType _safePollingTopology = ClusterType.Unknown;
         private string _safePollingUnavailableReason = "The engine has not finished initialization.";
         private static readonly WriteConcern ReplicaSetCommitWriteConcern = WriteConcern.WMajority.With(journal: true);
@@ -279,8 +280,10 @@ namespace NEventStore.Persistence.MongoDB
                 // the allocator so it and the commit operations use the same collection handle.
                 ConfigureSafePollingDefaults();
 
-                _checkpointGenerator = _options.CheckpointGenerator ??
+                var suppliedGenerator = _options.CheckpointGenerator;
+                _checkpointGenerator = suppliedGenerator ??
                     new AlwaysQueryDbForNextValueCheckpointGenerator(PersistedCommits);
+                _usesEngineCreatedCheckpointGenerator = suppliedGenerator is null;
 
                 // EmptyRecycleBin();
             });
@@ -427,9 +430,10 @@ namespace NEventStore.Persistence.MongoDB
             if (!_enableSafeCheckpointPolling)
                 return (ClusterType.Unknown, "EnableSafeCheckpointPolling is false.");
 
-            // Custom generators (including subclasses) can allocate higher IDs before lower IDs are occupied.
-            if (_checkpointGenerator?.GetType() != typeof(AlwaysQueryDbForNextValueCheckpointGenerator))
-                return (ClusterType.Unknown, "Safe polling requires the built-in database-querying checkpoint generator. Leave CheckpointGenerator unset.");
+            // Only the engine-created generator is bound to this engine's Commits collection and read settings.
+            // A supplied generator can query a different collection even if it is the same concrete type.
+            if (!_usesEngineCreatedCheckpointGenerator)
+                return (ClusterType.Unknown, "Safe polling requires the built-in database-querying checkpoint generator created by the engine. Leave CheckpointGenerator unset.");
 
             var settings = PersistedCommits.Settings;
             if (settings.ReadPreference.ReadPreferenceMode != ReadPreferenceMode.Primary)
