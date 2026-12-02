@@ -154,8 +154,6 @@ public class Issue118SafePolling
         ICheckpointGenerator? generator = null, bool enableSafePolling = true)
     {
         var options = new MongoPersistenceOptions { DisableSnapshotSupport = true };
-        if (database.Client.Settings.ReplicaSetName is not null)
-            options.UseReplicaSetSafePolling();
         options.CheckpointGenerator = generator;
         options.EnableSafeCheckpointPolling = enableSafePolling;
         var engine = new MongoPersistenceEngine(database, serializer ?? new DocumentObjectSerializer(), options);
@@ -184,35 +182,56 @@ public class Issue118SafePolling
     }
 
     [Test]
-    public void Replica_set_opt_in_applies_the_required_commit_settings_to_this_instance_only()
+    public async Task One_opt_in_applies_only_the_defaults_for_the_connected_topology()
     {
-        var options = new MongoPersistenceOptions();
-        var legacy = new MongoPersistenceOptions();
-        options.UseReplicaSetSafePolling().Should().BeSameAs(options);
+        var database = OpenDatabase();
+        try
+        {
+            var options = new MongoPersistenceOptions
+            {
+                DisableSnapshotSupport = true,
+                EnableSafeCheckpointPolling = true
+            };
+            using var engine = new InspectableEngine(database, options);
+            // The connection's URI isn't used to choose the profile; the live topology is.
+            engine.Initialize();
+            engine.SupportsSafeCheckpointPolling.Should().BeTrue();
+            engine.CommitSettings.ReadPreference.Should().Be(ReadPreference.Primary);
+            bool replicaSet = database.Client.Settings.ReplicaSetName is not null;
+            engine.CommitSettings.ReadConcern.Should().Be(replicaSet ? ReadConcern.Majority : ReadConcern.Default);
+            engine.CommitSettings.WriteConcern.Should().Be(replicaSet ? WriteConcern.WMajority.With(journal: true) : WriteConcern.Acknowledged);
+            options.CommitReadConcern.Should().BeNull();
+            options.CommitWriteConcern.Should().BeNull();
 
-        options.EnableSafeCheckpointPolling.Should().BeTrue();
-        var settings = options.GetCommitSettings();
-        settings.ReadPreference.Should().Be(ReadPreference.Primary);
-        settings.ReadConcern.Should().Be(ReadConcern.Majority);
-        settings.WriteConcern.Should().Be(WriteConcern.WMajority.With(journal: true));
-        options.GetInsertCommitWriteConcern().Should().Be(WriteConcern.WMajority.With(journal: true));
-        legacy.EnableSafeCheckpointPolling.Should().BeFalse();
-        legacy.GetInsertCommitWriteConcern().Should().Be(WriteConcern.Acknowledged);
+            using var legacy = new InspectableEngine(database, new MongoPersistenceOptions { DisableSnapshotSupport = true });
+            legacy.Initialize();
+            legacy.SupportsSafeCheckpointPolling.Should().BeFalse();
+            legacy.CommitSettings.ReadConcern.Should().Be(ReadConcern.Default);
+            legacy.CommitSettings.WriteConcern.Should().Be(WriteConcern.Acknowledged);
+        }
+        finally
+        {
+            await database.Client.DropDatabaseAsync(database.DatabaseNamespace.DatabaseName);
+        }
     }
 
     [Test]
-    public void Replica_set_opt_in_preserves_explicit_commit_settings_before_or_after_selection()
+    public async Task Virtual_commit_option_overrides_are_not_replaced_by_topology_defaults()
     {
-        var options = new MongoPersistenceOptions { CommitReadPreference = ReadPreference.Nearest };
-        options.UseReplicaSetSafePolling();
-        options.CommitReadConcern = ReadConcern.Local;
-        options.CommitWriteConcern = WriteConcern.W1;
-        options.UseReplicaSetSafePolling();
-
-        options.GetCommitSettings().ReadPreference.Should().Be(ReadPreference.Nearest);
-        options.GetCommitSettings().ReadConcern.Should().Be(ReadConcern.Local);
-        options.GetCommitSettings().WriteConcern.Should().Be(WriteConcern.W1);
-        options.GetInsertCommitWriteConcern().Should().Be(WriteConcern.W1);
+        var database = OpenDatabase();
+        try
+        {
+            var options = new ExplicitLegacyCommitOptions { DisableSnapshotSupport = true, EnableSafeCheckpointPolling = true };
+            using var engine = new InspectableEngine(database, options);
+            engine.Initialize();
+            engine.CommitSettings.ReadConcern.Should().Be(ReadConcern.Local);
+            engine.CommitSettings.WriteConcern.Should().Be(WriteConcern.Acknowledged);
+            engine.SupportsSafeCheckpointPolling.Should().Be(database.Client.Settings.ReplicaSetName is null);
+        }
+        finally
+        {
+            await database.Client.DropDatabaseAsync(database.DatabaseNamespace.DatabaseName);
+        }
     }
 
     [Test]
@@ -221,13 +240,19 @@ public class Issue118SafePolling
         var database = OpenDatabase();
         try
         {
-            var options = new MongoPersistenceOptions().UseReplicaSetSafePolling();
-            options.DisableSnapshotSupport = true;
-            options.CommitReadPreference = ReadPreference.Nearest;
-            options.CommitReadConcern = ReadConcern.Local;
-            options.CommitWriteConcern = WriteConcern.W1;
-            using var engine = new MongoPersistenceEngine(database, new DocumentObjectSerializer(), options);
+            var options = new MongoPersistenceOptions
+            {
+                EnableSafeCheckpointPolling = true,
+                DisableSnapshotSupport = true,
+                CommitReadPreference = ReadPreference.Nearest,
+                CommitReadConcern = ReadConcern.Local,
+                CommitWriteConcern = WriteConcern.W1
+            };
+            using var engine = new InspectableEngine(database, options);
             engine.Initialize();
+            engine.CommitSettings.ReadPreference.Should().Be(ReadPreference.Nearest);
+            engine.CommitSettings.ReadConcern.Should().Be(ReadConcern.Local);
+            engine.CommitSettings.WriteConcern.Should().Be(WriteConcern.W1);
 
             var reader = (ISafeCheckpointPolling)engine;
             reader.SupportsSafeCheckpointPolling.Should().BeFalse();
@@ -239,6 +264,24 @@ public class Issue118SafePolling
         {
             await database.Client.DropDatabaseAsync(database.DatabaseNamespace.DatabaseName);
         }
+    }
+
+    private sealed class InspectableEngine(IMongoDatabase database, MongoPersistenceOptions options)
+        : MongoPersistenceEngine(database, new DocumentObjectSerializer(), options)
+    {
+        public MongoCollectionSettings CommitSettings => PersistedCommits.Settings;
+    }
+
+    private sealed class ExplicitLegacyCommitOptions : MongoPersistenceOptions
+    {
+        public override MongoCollectionSettings GetCommitSettings()
+        {
+            var settings = base.GetCommitSettings();
+            settings.ReadConcern = ReadConcern.Local;
+            return settings;
+        }
+
+        public override WriteConcern GetInsertCommitWriteConcern() => WriteConcern.Acknowledged;
     }
 
     private sealed class PausedSerializer : IDocumentSerializer, IDisposable

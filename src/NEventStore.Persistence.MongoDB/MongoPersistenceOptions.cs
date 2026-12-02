@@ -14,8 +14,6 @@ namespace NEventStore.Persistence.MongoDB
     /// </summary>
     public class MongoPersistenceOptions
     {
-        private static readonly WriteConcern ReplicaSetCommitWriteConcern = WriteConcern.WMajority.With(journal: true);
-
         /// <summary>Gets or sets the read preference for the commits collection.</summary>
         /// <value>The override, or <see langword="null"/> to inherit the MongoDB settings.</value>
         public ReadPreference? CommitReadPreference { get; set; }
@@ -175,36 +173,18 @@ namespace NEventStore.Persistence.MongoDB
         /// Gets or sets whether to offer safe checkpoint polling on a supported standalone server or replica set.
         /// </summary>
         /// <remarks>
-        /// Enable only when every writer uses the built-in database-querying checkpoint generator
-        /// and recycle-bin cleanup preserves checkpoint markers. On replica sets, use primary reads,
-        /// majority read concern and journaled majority write concern for commits. Call
-        /// <see cref="UseReplicaSetSafePolling"/> to apply those defaults.
-        /// Destructive maintenance or recovery that discards visible commits invalidates saved resume positions.
+        /// Set this option before building the engine. Initialization discovers the topology. A
+        /// standalone server keeps its ordinary commit settings. A replica set uses primary reads
+        /// by default and supplies majority reads and journaled majority writes when these concerns
+        /// have not been explicitly configured. The engine preserves explicit settings, including
+        /// virtual option overrides, but does not offer safe polling if the result is incompatible.
+        /// Enable this option on every writer sharing the collection, unless those writers already
+        /// use compatible settings. Every writer must use the built-in database-querying checkpoint
+        /// generator, and recycle-bin cleanup must preserve checkpoint markers. Destructive maintenance
+        /// or recovery that discards visible commits invalidates saved resume positions.
         /// </remarks>
         /// <value><see langword="true"/> to opt in; otherwise, <see langword="false"/>. The default is false.</value>
         public bool EnableSafeCheckpointPolling { get; set; }
-
-        /// <summary>
-        /// Enables safe polling with the required commit defaults for a MongoDB replica set.
-        /// </summary>
-        /// <remarks>
-        /// Applies primary reads, majority read concern, and journaled majority writes to the
-        /// commits collection. Apply this configuration before building the engine and on every
-        /// writer sharing the collection. The built-in checkpoint generator is required.
-        /// Only fills in unset concerns. Callers may override them, but the engine will not
-        /// offer safe polling if the resulting settings cannot guarantee a safe resume position.
-        /// This option does not change settings on other options instances or collections.
-        /// </remarks>
-        /// <returns>This options instance, for method chaining.</returns>
-        public MongoPersistenceOptions UseReplicaSetSafePolling()
-        {
-            // Supply durable commit defaults without replacing the caller's deliberate overrides.
-            CommitReadPreference ??= ReadPreference.Primary;
-            CommitReadConcern ??= ReadConcern.Majority;
-            CommitWriteConcern ??= ReplicaSetCommitWriteConcern;
-            EnableSafeCheckpointPolling = true;
-            return this;
-        }
 
         /// <summary>
         /// The strategy to use when a concurrency exception is detected.
