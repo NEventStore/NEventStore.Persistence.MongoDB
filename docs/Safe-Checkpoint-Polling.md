@@ -15,6 +15,12 @@ a separate discovery command. It applies defaults to its own `Commits` handle
 before constructing the allocator; it does not mutate the caller's options or
 shared MongoClient.
 
+The engine checks polling eligibility once, after successful initialization.
+A replica-set election does not change it; MongoDB still handles server
+selection and reports failed operations. Rebuild the engine if you change the
+deployment type (for example, converting a standalone server into a replica
+set) or settings that affect the guarantee.
+
 - **Standalone:** Keeps the ordinary primary/default-or-local read settings and
   acknowledged commits. Safe polling doesn't add a journal durability barrier.
 - **Replica set with an unsharded `Commits` collection:** Use normal replica-set

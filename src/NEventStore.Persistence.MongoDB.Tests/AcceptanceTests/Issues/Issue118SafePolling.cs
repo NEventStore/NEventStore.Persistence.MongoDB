@@ -266,10 +266,51 @@ public class Issue118SafePolling
         }
     }
 
+    [Test]
+    public async Task Repeated_capability_checks_and_rejected_polls_do_not_reinspect_the_collection()
+    {
+        var database = OpenDatabase();
+        try
+        {
+            using var engine = new InspectableEngine(database, new MongoPersistenceOptions
+            {
+                DisableSnapshotSupport = true,
+                EnableSafeCheckpointPolling = true
+            });
+            engine.SupportsSafeCheckpointPolling.Should().BeFalse();
+            engine.Initialize();
+            engine.CommitCollectionAccesses = 0;
+
+            for (var i = 0; i < 3; i++)
+                engine.SupportsSafeCheckpointPolling.Should().BeTrue();
+            foreach (bool useAsync in new[] { false, true })
+            {
+                Func<Task> poll = async () => { await Poll(engine, 0, MongoSystemBuckets.RecycleBin, useAsync); };
+                await poll.Should().ThrowAsync<NotSupportedException>();
+            }
+
+            engine.CommitCollectionAccesses.Should().Be(0);
+        }
+        finally
+        {
+            await database.Client.DropDatabaseAsync(database.DatabaseNamespace.DatabaseName);
+        }
+    }
+
     private sealed class InspectableEngine(IMongoDatabase database, MongoPersistenceOptions options)
         : MongoPersistenceEngine(database, new DocumentObjectSerializer(), options)
     {
         public MongoCollectionSettings CommitSettings => PersistedCommits.Settings;
+        public int CommitCollectionAccesses { get; set; }
+
+        protected override IMongoCollection<BsonDocument> PersistedCommits
+        {
+            get
+            {
+                CommitCollectionAccesses++;
+                return base.PersistedCommits;
+            }
+        }
     }
 
     private sealed class ExplicitLegacyCommitOptions : MongoPersistenceOptions
