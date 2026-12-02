@@ -66,6 +66,9 @@ To build the project locally on a Windows Machine:
   NEventStore.MongoDB="mongodb://localhost:50002/NEventStore"
   ```
 
+For replica-set coverage, including election and rollback tests, see the
+[local Docker replica-set setup](docker/Readme.md#replica-set-tests).
+
 ### MongoDB driver coverage
 
 The production reference stays at MongoDB.Driver 3.0.0 and the published range stays
