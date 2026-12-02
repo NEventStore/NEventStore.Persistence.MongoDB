@@ -8,6 +8,7 @@
 
 ### Breaking Changes
 
+- The MongoDB engine now rejects an unacknowledged commit write concern at construction, even with safe polling disabled. If a custom `GetInsertCommitWriteConcern()` override returns `WriteConcern.Unacknowledged`, change it to an acknowledged concern so rejected inserts cannot be reported as successful. The default and the concerns for stream heads and snapshots are unchanged. [#118](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/118)
 - `EmptyRecycleBin` and `EmptyRecycleBinAsync` now compact eligible recycled commits into three-field checkpoint markers rather than deleting the documents. Markers are internal, contain no original identity or payload, and are not returned by the adapter. The existing strict cutoff is unchanged.
 - Pause recycle-bin cleanup during a mixed-version rollout. Upgrade **all** processes that read or clean the recycle bin before running the new cleanup: older readers cannot interpret the marker shape, and older cleanup can delete the markers and reintroduce checkpoint reuse. Once markers exist, do not roll those operations back to an older adapter. Keep markers intact; do not delete them manually. No eager data migration is needed. This change does not alter `Purge` or `Drop` behavior.
 

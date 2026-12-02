@@ -47,6 +47,9 @@ namespace NEventStore.Persistence.MongoDB
         /// Initializes a new instance of the <see cref="MongoPersistenceEngine"/> class.
         /// </summary>
         /// <exception cref="ArgumentNullException"></exception>
+        /// <exception cref="ArgumentException">
+        /// <paramref name="options"/> resolves to an unacknowledged commit write concern.
+        /// </exception>
         public MongoPersistenceEngine(
             IMongoDatabase store,
             IDocumentSerializer serializer,
@@ -63,6 +66,15 @@ namespace NEventStore.Persistence.MongoDB
             var _snapshotSettings = _options.GetSnapshotSettings();
             var _streamSettings = _options.GetStreamSettings();
             var _insertCommitWriteConcern = _options.GetInsertCommitWriteConcern();
+
+            // Commit retries and optimistic concurrency need the server's duplicate-key response,
+            // even without safe polling. Validate the effective option, including virtual overrides.
+            if (!_insertCommitWriteConcern.IsAcknowledged)
+            {
+                throw new ArgumentException(
+                    "Commit writes require acknowledgment. Set CommitWriteConcern or override GetInsertCommitWriteConcern() to use an acknowledged write concern.",
+                    nameof(options));
+            }
 
             // Record the source of the settings before the driver fills in inherited defaults.
             // A virtual insert concern is authoritative even when it deliberately returns Acknowledged.
