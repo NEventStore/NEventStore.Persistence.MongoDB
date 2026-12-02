@@ -14,6 +14,20 @@ namespace NEventStore.Persistence.MongoDB
     /// </summary>
     public class MongoPersistenceOptions
     {
+        private static readonly WriteConcern ReplicaSetCommitWriteConcern = WriteConcern.WMajority.With(journal: true);
+
+        /// <summary>Gets or sets the read preference for the commits collection.</summary>
+        /// <value>The override, or <see langword="null"/> to inherit the MongoDB settings.</value>
+        public ReadPreference? CommitReadPreference { get; set; }
+
+        /// <summary>Gets or sets the read concern for the commits collection.</summary>
+        /// <value>The override, or <see langword="null"/> to inherit the MongoDB settings.</value>
+        public ReadConcern? CommitReadConcern { get; set; }
+
+        /// <summary>Gets or sets the write concern for the commits collection.</summary>
+        /// <value>The override, or <see langword="null"/> to keep acknowledged commit writes.</value>
+        public WriteConcern? CommitWriteConcern { get; set; }
+
         /// <summary>
         /// <para>
         /// The <see cref="IMongoClient"/> instance to use to connect to the Mongo server.
@@ -36,21 +50,28 @@ namespace NEventStore.Persistence.MongoDB
         /// <returns>the write concern for the commit insert operation</returns>
         public virtual WriteConcern GetInsertCommitWriteConcern()
         {
-            // for concurrency / duplicate commit detection safe mode is required
-            // minimum level is Acknowledged
-            return WriteConcern.Acknowledged;
+            // Preserve the historical behavior when no commit write concern is selected.
+            return CommitWriteConcern ?? WriteConcern.Acknowledged;
         }
 
         /// <summary>
-        /// Get the MongoCollectionSettings for the Commits collection.
+        /// Gets the settings for the commits collection.
         /// </summary>
+        /// <returns>The commit collection settings for this options instance.</returns>
         public virtual MongoCollectionSettings GetCommitSettings()
         {
-            return new MongoCollectionSettings
+            var settings = new MongoCollectionSettings
             {
                 AssignIdOnInsert = false,
-                WriteConcern = WriteConcern.Acknowledged
+                WriteConcern = CommitWriteConcern ?? WriteConcern.Acknowledged
             };
+            // Only set explicit concerns so an unconfigured engine still inherits the existing read settings.
+            if (CommitReadPreference is { } preference)
+                settings.ReadPreference = preference;
+            if (CommitReadConcern is { } concern)
+                settings.ReadConcern = concern;
+
+            return settings;
         }
 
         /// <summary>
@@ -156,11 +177,34 @@ namespace NEventStore.Persistence.MongoDB
         /// <remarks>
         /// Enable only when every writer uses the built-in database-querying checkpoint generator
         /// and recycle-bin cleanup preserves checkpoint markers. On replica sets, use primary reads,
-        /// majority read concern and journaled majority write concern for commits.
+        /// majority read concern and journaled majority write concern for commits. Call
+        /// <see cref="UseReplicaSetSafePolling"/> to apply those defaults.
         /// Destructive maintenance or recovery that discards visible commits invalidates saved resume positions.
         /// </remarks>
         /// <value><see langword="true"/> to opt in; otherwise, <see langword="false"/>. The default is false.</value>
         public bool EnableSafeCheckpointPolling { get; set; }
+
+        /// <summary>
+        /// Enables safe polling with the required commit defaults for a MongoDB replica set.
+        /// </summary>
+        /// <remarks>
+        /// Applies primary reads, majority read concern, and journaled majority writes to the
+        /// commits collection. Apply this configuration before building the engine and on every
+        /// writer sharing the collection. The built-in checkpoint generator is required.
+        /// Only fills in unset concerns. Callers may override them, but the engine will not
+        /// offer safe polling if the resulting settings cannot guarantee a safe resume position.
+        /// This option does not change settings on other options instances or collections.
+        /// </remarks>
+        /// <returns>This options instance, for method chaining.</returns>
+        public MongoPersistenceOptions UseReplicaSetSafePolling()
+        {
+            // Supply durable commit defaults without replacing the caller's deliberate overrides.
+            CommitReadPreference ??= ReadPreference.Primary;
+            CommitReadConcern ??= ReadConcern.Majority;
+            CommitWriteConcern ??= ReplicaSetCommitWriteConcern;
+            EnableSafeCheckpointPolling = true;
+            return this;
+        }
 
         /// <summary>
         /// The strategy to use when a concurrency exception is detected.

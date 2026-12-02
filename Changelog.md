@@ -4,7 +4,7 @@
 
 - Prevent recycle-bin cleanup from releasing checkpoints that a delayed append could reuse. Standalone MongoDB remains supported. Physical deletion without checkpoint reuse is deferred to [#119](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/119). [#117](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/117)
 
-- Add opt-in safe checkpoint polling for qualified standalone and replica-set MongoDB deployments. Both read paths use a bounded checkpoint window; legacy behavior is unchanged unless you configure different commit concerns. [#118](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/118)
+- Add opt-in safe checkpoint polling for qualified standalone and replica-set MongoDB deployments. Both read paths use a bounded checkpoint window; call `MongoPersistenceOptions.UseReplicaSetSafePolling()` to enable it and set primary reads, majority read concern, and journaled majority commit writes without subclassing. Apply it to every writer sharing the collection. Explicit overrides are preserved; incompatible settings disable safe polling, not legacy operations. Standalone and legacy defaults are unchanged. [#118](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/118)
 
 ### Breaking Changes
 

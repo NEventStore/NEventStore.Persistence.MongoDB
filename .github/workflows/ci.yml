@@ -207,9 +207,10 @@ jobs:
             timeout 45s bash -c 'until docker exec "nes118-$1" mongosh "mongodb://127.0.0.1:$1/?directConnection=true&serverSelectionTimeoutMS=2000" --quiet --eval "db.adminCommand({ping: 1})"; do sleep 1; done' -- "$port"
           done
           docker exec nes118-27117 mongosh "mongodb://127.0.0.1:27117/?directConnection=true&serverSelectionTimeoutMS=2000" --quiet --eval '
-            assert.commandWorked(rs.initiate({_id:"nes118",settings:{catchUpTimeoutMillis:0,chainingAllowed:false},members:[
-              {_id:0,host:"localhost:27117"},{_id:1,host:"localhost:27118"},{_id:2,host:"localhost:27119"}]}));'
-          timeout 60s bash -c 'until docker exec nes118-27117 mongosh --quiet "mongodb://localhost:27117,localhost:27118,localhost:27119/?replicaSet=nes118&serverSelectionTimeoutMS=2000" --eval "assert.eq(1, db.hello().isWritablePrimary ? 1 : 0)"; do sleep 1; done'
+            const result = db.adminCommand({replSetInitiate:{_id:"nes118",settings:{catchUpTimeoutMillis:0,chainingAllowed:false},members:[
+              {_id:0,host:"localhost:27117"},{_id:1,host:"localhost:27118"},{_id:2,host:"localhost:27119"}]}});
+            if (result.ok !== 1) throw new Error(EJSON.stringify(result));'
+          timeout 60s bash -c 'until docker exec nes118-27117 mongosh --quiet "mongodb://localhost:27117,localhost:27118,localhost:27119/?replicaSet=nes118&serverSelectionTimeoutMS=2000" --eval "if (!db.hello().isWritablePrimary) quit(1); const status = db.adminCommand({replSetGetStatus: 1}); if (status.members.filter(m => m.stateStr === \"SECONDARY\").length !== 2) quit(1);"; do sleep 1; done'
 
       - name: Run provider suite and replica-set failover tests
         run: dotnet test ./src/NEventStore.Persistence.MongoDB.Tests/NEventStore.Persistence.MongoDB.Core.Tests.csproj -c Release -p:TargetFrameworks=net10.0 -p:MongoDbDriverTestVersion=${{ matrix.driver }} --logger "trx;LogFileName=replica-${{ matrix.driver }}.trx"
