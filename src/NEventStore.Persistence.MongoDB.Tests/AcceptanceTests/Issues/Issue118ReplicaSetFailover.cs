@@ -85,14 +85,21 @@ public class Issue118ReplicaSetFailover
     {
         var control = OpenTestReplicaSet();
         var database = control.GetDatabase($"issue118-rollback-{Guid.NewGuid():N}");
-        // Use the live members and their roles, not seed aliases or a second read of the test URI.
-        var status = await control.GetDatabase("admin")
-            .RunCommandAsync<BsonDocument>(new BsonDocument("replSetGetStatus", 1));
-        var members = status["members"].AsBsonArray.Select(member => member.AsBsonDocument).ToArray();
+        // Discover the actual roles, not seed aliases. The preceding test may have just
+        // stepped down a primary, which can still be recovering when this case starts.
+        BsonDocument[] members = Array.Empty<BsonDocument>();
+        await Eventually(async () =>
+        {
+            var status = await control.GetDatabase("admin")
+                .RunCommandAsync<BsonDocument>(new BsonDocument("replSetGetStatus", 1));
+            members = status["members"].AsBsonArray.Select(member => member.AsBsonDocument).ToArray();
+            return members.Length == 3
+                && members.Count(member => member["stateStr"].AsString == "PRIMARY") == 1
+                && members.Count(member => member["stateStr"].AsString == "SECONDARY") == 2;
+        });
         string oldPrimary = members.Single(member => member["stateStr"].AsString == "PRIMARY")["name"].AsString;
         var secondaries = members.Where(member => member["stateStr"].AsString == "SECONDARY")
             .Select(member => member["name"].AsString).ToArray();
-        secondaries.Should().HaveCount(2);
 
         // These commands are only for the validated disposable loopback fixture.
         var fixturePorts = control.Settings.Servers.Select(seed => seed.Port).ToArray();
