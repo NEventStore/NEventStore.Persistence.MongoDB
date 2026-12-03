@@ -85,12 +85,22 @@ public class Issue118ReplicaSetFailover
     {
         var control = OpenTestReplicaSet();
         var database = control.GetDatabase($"issue118-rollback-{Guid.NewGuid():N}");
-        string oldPrimary = await GetPrimary(control);
+        // Use the live members and their roles, not seed aliases or a second read of the test URI.
+        var status = await control.GetDatabase("admin")
+            .RunCommandAsync<BsonDocument>(new BsonDocument("replSetGetStatus", 1));
+        var members = status["members"].AsBsonArray.Select(member => member.AsBsonDocument).ToArray();
+        string oldPrimary = members.Single(member => member["stateStr"].AsString == "PRIMARY")["name"].AsString;
+        var secondaries = members.Where(member => member["stateStr"].AsString == "SECONDARY")
+            .Select(member => member["name"].AsString).ToArray();
+        secondaries.Should().HaveCount(2);
+
+        // These commands are only for the validated disposable loopback fixture.
+        var fixturePorts = control.Settings.Servers.Select(seed => seed.Port).ToArray();
+        foreach (var endpoint in secondaries.Append(oldPrimary))
+            fixturePorts.Any(port => endpoint == $"localhost:{port}" || endpoint == $"127.0.0.1:{port}")
+                .Should().BeTrue("the member must belong to the dedicated loopback test fixture");
         var oldAdmin = DirectAdmin(oldPrimary);
-        var members = MongoUrl.Create(AcceptanceTestMongoPersistenceFactory.GetConnectionString()).Servers;
-        var secondaryAdmins = members.Where(s => s.ToString() != oldPrimary)
-            .Select(s => DirectAdmin(s.ToString())).ToArray();
-        secondaryAdmins.Should().HaveCount(2);
+        var secondaryAdmins = secondaries.Select(DirectAdmin).ToArray();
         bool inMaintenance = false;
         try
         {
