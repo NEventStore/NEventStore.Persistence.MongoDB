@@ -8,7 +8,7 @@
     <TestTfmsInParallel>false</TestTfmsInParallel>
     <IsTestProject>true</IsTestProject>
     <!-- Test-only override. Keep the production project and published range unchanged. -->
-    <MongoDbDriverTestVersion Condition="'$(MongoDbDriverTestVersion)' == ''">3.14.0</MongoDbDriverTestVersion>
+    <MongoDbDriverTestVersion Condition="'$(MongoDbDriverTestVersion)' == ''">3.14.1</MongoDbDriverTestVersion>
   </PropertyGroup>
 
   <PropertyGroup>
