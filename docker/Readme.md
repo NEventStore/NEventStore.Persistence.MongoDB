@@ -50,7 +50,7 @@ env 'NEventStore.MongoDB=mongodb://localhost:27117,localhost:27118,localhost:271
 
 Add `--filter 'TestCategory=ReplicaSetFailover'` to run only the four sync/async
 election and rollback tests. Add `-p:MongoDbDriverTestVersion=3.0.0` to test
-the minimum supported driver; the default test driver is 3.14.0.
+the minimum supported driver; the default test driver is 3.14.1.
 
 Inspect the logs if startup fails, then remove the disposable environment when done:
 
