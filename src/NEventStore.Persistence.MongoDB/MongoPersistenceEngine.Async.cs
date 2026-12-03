@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Runtime.ExceptionServices;
 using MongoDB.Bson;
 using MongoDB.Driver;
+using MongoDB.Driver.Core.Clusters;
 
 namespace NEventStore.Persistence.MongoDB
 {
@@ -46,6 +47,44 @@ namespace NEventStore.Persistence.MongoDB
                     legacy, cancellationToken);
             },
             observer, cancellationToken);
+        }
+
+        /// <inheritdoc/>
+        /// <exception cref="NotSupportedException">The configuration or bucket does not support safe polling.</exception>
+        public Task ReadForPollingAsync(long afterCheckpoint, string? bucketId, IAsyncObserver<ICommit> observer,
+            CancellationToken cancellationToken = default)
+        {
+            var topology = RequireSafePolling(bucketId);
+
+            return ObserveMongoAsync(async legacy =>
+            {
+                // Only replica sets need a shared session to keep the tip and cursor causally ordered.
+                using var session = topology == ClusterType.ReplicaSet
+                    ? await OpenPollingSessionAsync(legacy, cancellationToken).ConfigureAwait(false)
+                    : null;
+                long upperCheckpoint = legacy
+                    ? await GetLastCommittedCheckPointNumberAsync(cancellationToken, session).ConfigureAwait(false)
+                    : await TryMongoAsync(() => GetLastCommittedCheckPointNumberAsync(cancellationToken, session), cancellationToken)
+                        .ConfigureAwait(false);
+                if (upperCheckpoint <= afterCheckpoint)
+                    return;
+
+                await EnumerateMongoAsync(
+                    () => FindPollingWindow(afterCheckpoint, upperCheckpoint, bucketId, session).ToCursorAsync(cancellationToken),
+                    doc => observer.OnNextAsync(doc.ToCommit(_serializer), cancellationToken),
+                    legacy, cancellationToken).ConfigureAwait(false);
+            }, observer, cancellationToken);
+        }
+
+        /// <summary>Opens the replica-set polling session within the selected driver error boundary.</summary>
+        /// <param name="legacy">Whether the surrounding read already wraps driver errors.</param>
+        /// <param name="cancellationToken">The token used to request cancellation.</param>
+        /// <returns>A task that returns the causally consistent polling session.</returns>
+        private Task<IClientSessionHandle> OpenPollingSessionAsync(bool legacy, CancellationToken cancellationToken)
+        {
+            Task<IClientSessionHandle> Open() => PersistedCommits.Database.Client.StartSessionAsync(
+                new ClientSessionOptions { CausalConsistency = true }, cancellationToken);
+            return legacy ? Open() : TryMongoAsync(Open, cancellationToken);
         }
 
         /// <inheritdoc/>
@@ -645,7 +684,12 @@ namespace NEventStore.Persistence.MongoDB
                 await asyncObserver.OnCompletedAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        private async Task<Int64> GetLastCommittedCheckPointNumberAsync(CancellationToken cancellationToken)
+        /// <summary>Reads the greatest visible checkpoint, including retained recycle-bin markers.</summary>
+        /// <param name="cancellationToken">The token used to request cancellation.</param>
+        /// <param name="session">The polling session, or <see langword="null"/> for a regular read.</param>
+        /// <returns>A task that returns the checkpoint, or zero when no checkpoints exist.</returns>
+        private async Task<Int64> GetLastCommittedCheckPointNumberAsync(CancellationToken cancellationToken,
+            IClientSessionHandle? session = null)
         {
             var filter = Builders<BsonDocument>.Filter.Empty;
             var findOptions = new FindOptions<BsonDocument, BsonDocument>()
@@ -655,9 +699,10 @@ namespace NEventStore.Persistence.MongoDB
                 Sort = Builders<BsonDocument>.Sort.Descending(MongoCommitFields.CheckpointNumber)
             };
 
-            var cursor = await PersistedCommits
-                .FindAsync(filter, findOptions, cancellationToken)
-                .ConfigureAwait(false);
+            // The replica-set tip and cursor must share the same causal history.
+            var cursor = await (session is null
+                ? PersistedCommits.FindAsync(filter, findOptions, cancellationToken)
+                : PersistedCommits.FindAsync(session, filter, findOptions, cancellationToken)).ConfigureAwait(false);
             // FirstOrDefaultAsync owns and disposes the cursor, including on cancellation.
             var max = await cursor.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
 

@@ -164,6 +164,15 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests
         }
 
         [Fact]
+        public void Multiple_seed_addresses_with_a_single_seed_client_report_the_configuration_error()
+        {
+            var options = new MongoPersistenceOptions(mongoClient: new MongoClient("mongodb://localhost:50001"));
+            Action connect = () => options.ConnectToDatabase("mongodb://localhost:50001,localhost:50002/NEventStore?replicaSet=rs");
+            connect.Should().Throw<ArgumentException>()
+                .WithMessage("MongoClient instance was created with a different connection string: host and port should match.");
+        }
+
+        [Fact]
         public void Database_was_not_created()
         {
             _db.Should().BeNull();

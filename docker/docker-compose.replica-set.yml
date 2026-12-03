@@ -1,0 +1,62 @@
+# Disposable test cluster. The failover tests deliberately step down primaries
+# and pause replication; this fixture must never be pointed at application data.
+name: neventstore-replica-test
+services:
+  mongo-replica-test:
+    image: mongo:7.0.45
+    init: true
+    ports:
+      - "127.0.0.1:27117:27117"
+      - "127.0.0.1:27118:27118"
+      - "127.0.0.1:27119:27119"
+    # All three members share one container network so the advertised localhost
+    # addresses work for both the members and host-side tests, including Docker Desktop.
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        data=$$(mktemp -d)
+        pids=()
+        cleanup() {
+          if (( $${#pids[@]} )); then kill "$${pids[@]}" 2>/dev/null || true; fi
+          wait || true
+        }
+        trap cleanup EXIT
+        trap 'exit 143' TERM
+        for port in 27117 27118 27119; do
+          mkdir -p "$$data/$$port"
+          mongod --replSet nes118 --bind_ip_all --port "$$port" --dbpath "$$data/$$port" \
+            --wiredTigerCacheSizeGB 0.25 --oplogSize 128 --setParameter enableTestCommands=1 &
+          pids+=("$$!")
+        done
+        for port in 27117 27118 27119; do
+          until mongosh "mongodb://127.0.0.1:$$port/?directConnection=true&serverSelectionTimeoutMS=2000" \
+            --quiet --eval 'db.adminCommand({ping: 1})' >/dev/null 2>&1; do
+            for pid in "$${pids[@]}"; do kill -0 "$$pid"; done
+            sleep 1
+          done
+        done
+        # The rollback tests need a new primary to discard, not fetch, the old primary's lone write.
+        mongosh 'mongodb://127.0.0.1:27117/?directConnection=true&serverSelectionTimeoutMS=2000' --quiet --eval '
+          const result = db.adminCommand({replSetInitiate: {
+            _id: "nes118", settings: {catchUpTimeoutMillis: 0, chainingAllowed: false},
+            members: [{_id: 0, host: "localhost:27117"}, {_id: 1, host: "localhost:27118"}, {_id: 2, host: "localhost:27119"}]
+          }});
+          if (result.ok !== 1) throw new Error(EJSON.stringify(result));'
+        wait -n
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - mongodb://localhost:27117,localhost:27118,localhost:27119/?replicaSet=nes118&serverSelectionTimeoutMS=2000
+        - --quiet
+        - --eval
+        - >-
+          const status = db.adminCommand({replSetGetStatus: 1});
+          const healthy = status.members.filter(m => m.health === 1).map(m => m.stateStr);
+          if (healthy.filter(s => s === "PRIMARY").length !== 1 ||
+              healthy.filter(s => s === "SECONDARY").length !== 2) quit(1);
+      start_period: 15s
+      interval: 3s
+      timeout: 5s
+      retries: 25

@@ -14,6 +14,19 @@ namespace NEventStore.Persistence.MongoDB
     /// </summary>
     public class MongoPersistenceOptions
     {
+        /// <summary>Gets or sets the read preference for the commits collection.</summary>
+        /// <value>The override, or <see langword="null"/> to inherit the MongoDB settings.</value>
+        public ReadPreference? CommitReadPreference { get; set; }
+
+        /// <summary>Gets or sets the read concern for the commits collection.</summary>
+        /// <value>The override, or <see langword="null"/> to inherit the MongoDB settings.</value>
+        public ReadConcern? CommitReadConcern { get; set; }
+
+        /// <summary>Gets or sets the write concern for the commits collection.</summary>
+        /// <remarks>Unacknowledged commit writes are rejected because duplicate-key errors must reach the engine.</remarks>
+        /// <value>An acknowledged concern, or <see langword="null"/> to use the provider's default.</value>
+        public WriteConcern? CommitWriteConcern { get; set; }
+
         /// <summary>
         /// <para>
         /// The <see cref="IMongoClient"/> instance to use to connect to the Mongo server.
@@ -30,27 +43,33 @@ namespace NEventStore.Persistence.MongoDB
         public Action<MongoClientSettings>? ConfigureClientSettingsAction { get; set; }
 
         /// <summary>
-        /// Get the  <see href="http://docs.mongodb.org/manual/core/write-concern/#write-concern">WriteConcern</see> for the commit insert operation.
-        /// Concurrency / duplicate commit detection require a safe mode so level should be at least Acknowledged
+        /// Gets the write concern for commit inserts.
         /// </summary>
-        /// <returns>the write concern for the commit insert operation</returns>
+        /// <returns>An acknowledged write concern so commit retries and concurrency checks can see duplicate-key errors.</returns>
         public virtual WriteConcern GetInsertCommitWriteConcern()
         {
-            // for concurrency / duplicate commit detection safe mode is required
-            // minimum level is Acknowledged
-            return WriteConcern.Acknowledged;
+            // Preserve the historical behavior when no commit write concern is selected.
+            return CommitWriteConcern ?? WriteConcern.Acknowledged;
         }
 
         /// <summary>
-        /// Get the MongoCollectionSettings for the Commits collection.
+        /// Gets the settings for the commits collection.
         /// </summary>
+        /// <returns>The commit collection settings for this options instance.</returns>
         public virtual MongoCollectionSettings GetCommitSettings()
         {
-            return new MongoCollectionSettings
+            var settings = new MongoCollectionSettings
             {
                 AssignIdOnInsert = false,
-                WriteConcern = WriteConcern.Acknowledged
+                WriteConcern = CommitWriteConcern ?? WriteConcern.Acknowledged
             };
+            // Only set explicit concerns so an unconfigured engine still inherits the existing read settings.
+            if (CommitReadPreference is { } preference)
+                settings.ReadPreference = preference;
+            if (CommitReadConcern is { } concern)
+                settings.ReadConcern = concern;
+
+            return settings;
         }
 
         /// <summary>
@@ -133,7 +152,9 @@ namespace NEventStore.Persistence.MongoDB
                         throw new ArgumentException("MongoClient instance was created with a different connection string: hosts and ports should match.");
                     }
                 }
-                else if (clientSettings.Server.Host != builder.Server.Host
+                // Reject a multi-seed URI before using the single-server accessor, which would throw first.
+                else if (builder.Servers.Count() != 1
+                    || clientSettings.Server.Host != builder.Server.Host
                     || clientSettings.Server.Port != builder.Server.Port)
                 {
                     throw new ArgumentException("MongoClient instance was created with a different connection string: host and port should match.");
@@ -143,10 +164,31 @@ namespace NEventStore.Persistence.MongoDB
         }
 
         /// <summary>
-        /// This is the instance of the Id Generator I want to use to
-        /// generate checkpoint.
+        /// Gets or sets the checkpoint generator. Leave this unset for safe checkpoint polling.
         /// </summary>
+        /// <remarks>
+        /// A supplied generator still works with legacy operations, but the engine cannot guarantee
+        /// that it reads the same commits with the required settings, even if it is the built-in type.
+        /// </remarks>
         public ICheckpointGenerator? CheckpointGenerator { get; set; }
+
+        /// <summary>
+        /// Gets or sets whether to offer safe checkpoint polling on a supported standalone server or replica set.
+        /// </summary>
+        /// <remarks>
+        /// Set this option before building the engine. Initialization discovers the topology. A
+        /// standalone server keeps its ordinary commit settings. A replica set uses primary reads
+        /// by default and supplies majority reads and journaled majority writes when these concerns
+        /// have not been explicitly configured. The engine preserves explicit settings, including
+        /// virtual option overrides, but does not offer safe polling if the result is incompatible.
+        /// Enable this option on every writer sharing the collection, unless those writers already
+        /// use compatible settings. Leave <see cref="CheckpointGenerator"/> unset on every writer so
+        /// the engine creates the database-querying generator from its commits collection. Recycle-bin
+        /// cleanup must preserve checkpoint markers. Destructive maintenance or recovery that discards
+        /// visible commits invalidates saved resume positions.
+        /// </remarks>
+        /// <value><see langword="true"/> to opt in; otherwise, <see langword="false"/>. The default is false.</value>
+        public bool EnableSafeCheckpointPolling { get; set; }
 
         /// <summary>
         /// The strategy to use when a concurrency exception is detected.

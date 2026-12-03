@@ -5,6 +5,8 @@ using System.Globalization;
 using Microsoft.Extensions.Logging;
 using MongoDB.Bson;
 using MongoDB.Driver;
+using MongoDB.Driver.Core.Clusters;
+using MongoDB.Driver.Core.Servers;
 using NEventStore.Logging;
 using NEventStore.Persistence.MongoDB.Support;
 using NEventStore.Serialization;
@@ -14,7 +16,7 @@ namespace NEventStore.Persistence.MongoDB
     /// <summary>
     /// Represents a persistence engine that uses MongoDB to store commits and snapshots.
     /// </summary>
-    public partial class MongoPersistenceEngine : IPersistStreams
+    public partial class MongoPersistenceEngine : IPersistStreams, ISafeCheckpointPolling
     {
         private static readonly ILogger Logger = LogFactory.BuildLogger(typeof(MongoPersistenceEngine));
         private readonly IDocumentSerializer _serializer;
@@ -27,7 +29,15 @@ namespace NEventStore.Persistence.MongoDB
         private bool _initializing;
         private readonly MongoPersistenceOptions _options;
         private readonly string _systemBucketName;
+        private readonly bool _enableSafeCheckpointPolling;
+        private readonly bool _usesDefaultCommitReadConcern;
+        private readonly bool _usesDefaultCommitWriteConcern;
+        private IMongoCollection<BsonDocument> _persistedCommits;
         private ICheckpointGenerator? _checkpointGenerator;
+        private bool _usesEngineCreatedCheckpointGenerator;
+        private volatile ClusterType _safePollingTopology = ClusterType.Unknown;
+        private string _safePollingUnavailableReason = "The engine has not finished initialization.";
+        private static readonly WriteConcern ReplicaSetCommitWriteConcern = WriteConcern.WMajority.With(journal: true);
         private static readonly SortDefinition<BsonDocument> SortByAscendingCheckpointNumber = Builders<BsonDocument>.Sort.Ascending(MongoCommitFields.CheckpointNumber);
         private static readonly SortDefinition<BsonDocument> SortByAscendingStreamRevisionFrom = Builders<BsonDocument>.Sort.Ascending(MongoCommitFields.StreamRevisionFrom);
         private static readonly SortDefinition<BsonDocument> SortByDescendingSnapshotRevision = Builders<BsonDocument>.Sort.Descending(MongoSnapshotFields.FullQualifiedStreamRevision);
@@ -37,6 +47,9 @@ namespace NEventStore.Persistence.MongoDB
         /// Initializes a new instance of the <see cref="MongoPersistenceEngine"/> class.
         /// </summary>
         /// <exception cref="ArgumentNullException"></exception>
+        /// <exception cref="ArgumentException">
+        /// <paramref name="options"/> resolves to an unacknowledged commit write concern.
+        /// </exception>
         public MongoPersistenceEngine(
             IMongoDatabase store,
             IDocumentSerializer serializer,
@@ -46,6 +59,7 @@ namespace NEventStore.Persistence.MongoDB
             _serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _systemBucketName = options.SystemBucketName;
+            _enableSafeCheckpointPolling = options.EnableSafeCheckpointPolling;
 
             // set config options
             var _commitSettings = _options.GetCommitSettings();
@@ -53,8 +67,23 @@ namespace NEventStore.Persistence.MongoDB
             var _streamSettings = _options.GetStreamSettings();
             var _insertCommitWriteConcern = _options.GetInsertCommitWriteConcern();
 
-            // from the docs: IMongoCollection is thread safe and safe to be stored globally
-            PersistedCommits = db.GetCollection<BsonDocument>("Commits", _commitSettings).WithWriteConcern(_insertCommitWriteConcern);
+            // Commit retries and optimistic concurrency need the server's duplicate-key response,
+            // even without safe polling. Validate the effective option, including virtual overrides.
+            if (!_insertCommitWriteConcern.IsAcknowledged)
+            {
+                throw new ArgumentException(
+                    "Commit writes require acknowledgment. Set CommitWriteConcern or override GetInsertCommitWriteConcern() to use an acknowledged write concern.",
+                    nameof(options));
+            }
+
+            // Record the source of the settings before the driver fills in inherited defaults.
+            // A virtual insert concern is authoritative even when it deliberately returns Acknowledged.
+            _usesDefaultCommitReadConcern = _enableSafeCheckpointPolling && _commitSettings.ReadConcern is null;
+            _usesDefaultCommitWriteConcern = _enableSafeCheckpointPolling && options.CommitWriteConcern is null
+                && ((Func<WriteConcern>)options.GetInsertCommitWriteConcern).Method.DeclaringType == typeof(MongoPersistenceOptions);
+
+            // The thread-safe collection handles are local to this engine, not the shared client.
+            _persistedCommits = db.GetCollection<BsonDocument>("Commits", _commitSettings).WithWriteConcern(_insertCommitWriteConcern);
             PersistedStreamHeads = db.GetCollection<BsonDocument>("Streams", _streamSettings);
             PersistedSnapshots = db.GetCollection<BsonDocument>("Snapshots", _snapshotSettings);
         }
@@ -62,7 +91,11 @@ namespace NEventStore.Persistence.MongoDB
         /// <summary>
         /// Gets the collection of commits.
         /// </summary>
-        protected virtual IMongoCollection<BsonDocument> PersistedCommits { get; }
+        /// <remarks>
+        /// The default handle may gain replica-set polling concerns during initialization. A
+        /// derived engine that returns a different handle remains responsible for its concerns.
+        /// </remarks>
+        protected virtual IMongoCollection<BsonDocument> PersistedCommits => _persistedCommits;
 
         /// <summary>
         /// Gets the collection of stream heads.
@@ -99,7 +132,19 @@ namespace NEventStore.Persistence.MongoDB
                 try
                 {
                     InitializeStorage();
+                    var (safePollingTopology, unavailableReason) = EvaluateSafePollingTopology();
+
+                    // An explicit opt-in deserves an actionable startup warning, even when callers
+                    // only see a false capability through a wrapper. Legacy operations remain available.
+                    if (_enableSafeCheckpointPolling && unavailableReason is not null)
+                        MongoPersistenceEngineLogMessages.SafePollingUnavailable(Logger, unavailableReason);
+
+                    _safePollingUnavailableReason = unavailableReason ?? string.Empty;
                     _initialized = true;
+
+                    // Publish the result and diagnostic reason after storage and the allocator are ready.
+                    // Pollers can read them without taking the initialization lock or repeating warnings.
+                    _safePollingTopology = safePollingTopology;
                 }
                 finally
                 {
@@ -243,11 +288,45 @@ namespace NEventStore.Persistence.MongoDB
                     );
                 }
 
-                _checkpointGenerator = _options.CheckpointGenerator ??
+                // Index setup has already discovered the topology. Apply defaults before creating
+                // the allocator so it and the commit operations use the same collection handle.
+                ConfigureSafePollingDefaults();
+
+                var suppliedGenerator = _options.CheckpointGenerator;
+                _checkpointGenerator = suppliedGenerator ??
                     new AlwaysQueryDbForNextValueCheckpointGenerator(PersistedCommits);
+                _usesEngineCreatedCheckpointGenerator = suppliedGenerator is null;
 
                 // EmptyRecycleBin();
             });
+        }
+
+        /// <summary>Applies the replica-set concerns that an opted-in caller has not configured.</summary>
+        /// <remarks>
+        /// Called under the initialization lock, after the first real MongoDB commands. An extra
+        /// discovery round trip is unnecessary, and the same options instance can be used for
+        /// standalone and replica-set engines without changing that instance. Only the default
+        /// commits handle is replaced; standalone, legacy, and custom handles keep their settings.
+        /// </remarks>
+        private void ConfigureSafePollingDefaults()
+        {
+            if (!_enableSafeCheckpointPolling)
+                return;
+
+            var commits = PersistedCommits;
+            var client = commits.Database.Client;
+            if (!ReferenceEquals(commits, _persistedCommits) || client.Settings.DirectConnection == true
+                || client.Cluster.Description.Type != ClusterType.ReplicaSet)
+                return;
+
+            // MongoDB already defaults to primary reads. Do not mask a different inherited preference
+            // or read concern: an incompatible explicit setting must make the polling capability fail.
+            if (_usesDefaultCommitReadConcern && commits.Settings.ReadConcern.IsServerDefault)
+                commits = commits.WithReadConcern(ReadConcern.Majority);
+            if (_usesDefaultCommitWriteConcern)
+                commits = commits.WithWriteConcern(ReplicaSetCommitWriteConcern);
+
+            _persistedCommits = commits;
         }
 
         // A retired checkpoint keeps only _id, the reserved bucket, and a numeric StreamId.
@@ -346,6 +425,141 @@ namespace NEventStore.Persistence.MongoDB
                     .Sort(SortByAscendingCheckpointNumber))
                     .Select(x => x.ToCommit(_serializer));
             });
+        }
+
+        /// <inheritdoc/>
+        public bool SupportsSafeCheckpointPolling => _safePollingTopology != ClusterType.Unknown;
+
+        /// <summary>Qualifies the initialized topology and commit settings for safe polling.</summary>
+        /// <remarks>
+        /// A primary election changes the selected server, not the replica-set strategy. The
+        /// driver continues to handle server selection and failures. Rebuild the engine after
+        /// changing the actual deployment type or its safety configuration.
+        /// </remarks>
+        /// <returns>The supported topology, or <see cref="ClusterType.Unknown"/> and the reason it is unavailable.</returns>
+        private (ClusterType Topology, string? UnavailableReason) EvaluateSafePollingTopology()
+        {
+            if (!_enableSafeCheckpointPolling)
+                return (ClusterType.Unknown, "EnableSafeCheckpointPolling is false.");
+
+            // Only the engine-created generator is bound to this engine's Commits collection and read settings.
+            // A supplied generator can query a different collection even if it is the same concrete type.
+            if (!_usesEngineCreatedCheckpointGenerator)
+                return (ClusterType.Unknown, "Safe polling requires the built-in database-querying checkpoint generator created by the engine. Leave CheckpointGenerator unset.");
+
+            var settings = PersistedCommits.Settings;
+            if (settings.ReadPreference.ReadPreferenceMode != ReadPreferenceMode.Primary)
+                return (ClusterType.Unknown, "The Commits collection must use ReadPreference.Primary.");
+            if (!settings.WriteConcern.IsAcknowledged)
+                return (ClusterType.Unknown, "The Commits collection must use acknowledged writes.");
+
+            var client = PersistedCommits.Database.Client;
+            var topology = client.Cluster.Description;
+            if (topology.Servers.Count == 1 && topology.Servers[0].Type == ServerType.Standalone)
+                return settings.ReadConcern.IsServerDefault || settings.ReadConcern.Level == ReadConcernLevel.Local
+                    ? (ClusterType.Standalone, null)
+                    : (ClusterType.Unknown, "Standalone safe polling requires the default or local read concern.");
+
+            if (topology.Type != ClusterType.ReplicaSet)
+                return (ClusterType.Unknown, $"The detected topology ({topology.Type}) is not supported. Use standalone MongoDB or a replica set.");
+            if (client.Settings.DirectConnection == true)
+                return (ClusterType.Unknown, "Replica-set safe polling requires replica-set discovery; remove directConnection=true.");
+            if (settings.ReadConcern.Level != ReadConcernLevel.Majority)
+                return (ClusterType.Unknown, "Replica-set safe polling requires ReadConcern.Majority.");
+
+            // Do not publish a cursor based on a write that can disappear during an ordinary election.
+            // An explicit journal requirement avoids relying on the replica set's default for majority writes.
+            if (settings.WriteConcern.Journal != true || !Equals(settings.WriteConcern.W, WriteConcern.WMajority.W))
+                return (ClusterType.Unknown, "Replica-set safe polling requires journaled majority commit writes (w:majority, j:true).");
+
+            return (ClusterType.ReplicaSet, null);
+        }
+
+        /// <inheritdoc/>
+        /// <exception cref="NotSupportedException">The configuration or bucket does not support safe polling.</exception>
+        public IEnumerable<ICommit> ReadForPolling(long afterCheckpoint, string? bucketId)
+        {
+            return RequireSafePolling(bucketId) == ClusterType.ReplicaSet
+                ? ReadReplicaSetPollingWindow(afterCheckpoint, bucketId)
+                : ReadPollingWindow(afterCheckpoint, bucketId, session: null).Select(doc => doc.ToCommit(_serializer));
+        }
+
+        /// <summary>Reads one replica-set window in a causally consistent session.</summary>
+        /// <param name="afterCheckpoint">The exclusive lower checkpoint bound.</param>
+        /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <returns>The commits in the polling window.</returns>
+        private IEnumerable<ICommit> ReadReplicaSetPollingWindow(long afterCheckpoint, string? bucketId)
+        {
+            // Keep the session alive until the cursor is disposed. A new primary must not serve a
+            // view older than the one used to capture the bound.
+            using var session = TryMongo(() => PersistedCommits.Database.Client.StartSession(
+                new ClientSessionOptions { CausalConsistency = true }));
+            foreach (var doc in ReadPollingWindow(afterCheckpoint, bucketId, session))
+                yield return doc.ToCommit(_serializer);
+        }
+
+        /// <summary>Streams one bounded polling window using the requested session.</summary>
+        /// <param name="afterCheckpoint">The exclusive lower checkpoint bound.</param>
+        /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <param name="session">The replica-set session, or <see langword="null"/> for a standalone poll.</param>
+        /// <returns>The stored documents in the polling window.</returns>
+        private IEnumerable<BsonDocument> ReadPollingWindow(long afterCheckpoint, string? bucketId, IClientSessionHandle? session)
+        {
+            return TryMongo(() =>
+            {
+                // Freeze the observed tip for this poll; subsequent batches must not extend the window.
+                var upperCheckpoint = GetLastCommittedCheckPointNumber(session);
+                if (upperCheckpoint <= afterCheckpoint)
+                    return Enumerable.Empty<BsonDocument>();
+
+                return EnumerateMongo(FindPollingWindow(afterCheckpoint, upperCheckpoint, bucketId, session));
+            });
+        }
+
+        /// <summary>Checks the cached polling capability and the bucket supplied for this poll.</summary>
+        /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <returns>The topology to use for this poll.</returns>
+        /// <exception cref="NotSupportedException">Safe polling is not supported or the recycle bin was requested.</exception>
+        private ClusterType RequireSafePolling(string? bucketId)
+        {
+            var topology = _safePollingTopology;
+            if (topology == ClusterType.Unknown)
+                throw new NotSupportedException($"Safe checkpoint polling is unavailable: {_safePollingUnavailableReason}");
+
+            // Recycling moves existing checkpoints into this bucket, so old IDs can become newly eligible.
+            if (bucketId == MongoSystemBuckets.RecycleBin)
+                throw new NotSupportedException("The recycle bin does not support safe checkpoint polling.");
+
+            return topology;
+        }
+
+        /// <summary>Builds the ordered cursor query for a captured polling window.</summary>
+        /// <param name="afterCheckpoint">The exclusive lower checkpoint bound.</param>
+        /// <param name="upperCheckpoint">The inclusive checkpoint bound captured at the start of the poll.</param>
+        /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <param name="session">The replica-set session, or <see langword="null"/> for a standalone poll.</param>
+        /// <returns>The sorted find operation for the polling window.</returns>
+        private IFindFluent<BsonDocument, BsonDocument> FindPollingWindow(long afterCheckpoint, long upperCheckpoint,
+            string? bucketId, IClientSessionHandle? session)
+        {
+            var query = CreateSafePollingFilter(afterCheckpoint, upperCheckpoint, bucketId);
+            return (session is null ? PersistedCommits.Find(query) : PersistedCommits.Find(session, query))
+                .Sort(SortByAscendingCheckpointNumber);
+        }
+
+        /// <summary>Restricts a poll to active commits in its fixed checkpoint window.</summary>
+        /// <param name="afterCheckpoint">The exclusive lower checkpoint bound.</param>
+        /// <param name="upperCheckpoint">The inclusive checkpoint bound captured at the start of the poll.</param>
+        /// <param name="bucketId">The bucket to poll, or <see langword="null"/> for all active buckets.</param>
+        /// <returns>The MongoDB filter for the requested window.</returns>
+        private static FilterDefinition<BsonDocument> CreateSafePollingFilter(long afterCheckpoint, long upperCheckpoint, string? bucketId)
+        {
+            var filter = Builders<BsonDocument>.Filter;
+            var scope = bucketId is null
+                ? filter.Ne(MongoCommitFields.BucketId, MongoSystemBuckets.RecycleBin)
+                : GetCommitBucketFilter(bucketId);
+            return scope & filter.Gt(MongoCommitFields.CheckpointNumber, afterCheckpoint)
+                & filter.Lte(MongoCommitFields.CheckpointNumber, upperCheckpoint);
         }
 
         /// <inheritdoc/>
@@ -882,7 +1096,10 @@ namespace NEventStore.Persistence.MongoDB
             };
         }
 
-        private Int64 GetLastCommittedCheckPointNumber()
+        /// <summary>Reads the greatest visible checkpoint, including retained recycle-bin markers.</summary>
+        /// <param name="session">The polling session, or <see langword="null"/> for a regular read.</param>
+        /// <returns>The greatest checkpoint, or zero when no checkpoints exist.</returns>
+        private Int64 GetLastCommittedCheckPointNumber(IClientSessionHandle? session = null)
         {
             var filter = Builders<BsonDocument>.Filter.Empty;
             var findOptions = new FindOptions<BsonDocument, BsonDocument>()
@@ -892,9 +1109,10 @@ namespace NEventStore.Persistence.MongoDB
                 Sort = Builders<BsonDocument>.Sort.Descending(MongoCommitFields.CheckpointNumber)
             };
 
-            var max = PersistedCommits
-               .FindSync(filter, findOptions)
-               .FirstOrDefault();
+            // The replica-set tip and cursor must share the same causal history.
+            var max = (session is null
+                ? PersistedCommits.FindSync(filter, findOptions)
+                : PersistedCommits.FindSync(session, filter, findOptions)).FirstOrDefault();
 
             return max?[MongoCommitFields.CheckpointNumber].AsInt64 ?? 0L;
         }
