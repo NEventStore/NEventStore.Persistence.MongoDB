@@ -5,6 +5,7 @@ using global::MongoDB.Bson;
 using global::MongoDB.Driver;
 using NEventStore.Persistence.AcceptanceTests;
 using NEventStore.Persistence.MongoDB.Support;
+using NEventStore.PollingClient;
 using NEventStore.Serialization;
 using NUnit.Framework;
 
@@ -187,14 +188,17 @@ public class Issue118SafePolling
         }
     }
 
-    private static IMongoDatabase OpenDatabase()
+    private static IMongoDatabase OpenDatabase() =>
+        new MongoPersistenceOptions().ConnectToDatabase(CreateTestConnectionString());
+
+    private static string CreateTestConnectionString()
     {
         _ = new AcceptanceTestMongoPersistenceFactory();
         var url = new MongoUrlBuilder(AcceptanceTestMongoPersistenceFactory.GetConnectionString())
         {
             DatabaseName = $"issue118-{Guid.NewGuid():N}"
         };
-        return new MongoPersistenceOptions().ConnectToDatabase(url.ToString());
+        return url.ToString();
     }
 
     private static MongoPersistenceEngine OpenEngine(IMongoDatabase database, IDocumentSerializer? serializer = null,
@@ -334,6 +338,161 @@ public class Issue118SafePolling
         {
             await database.Client.DropDatabaseAsync(database.DatabaseNamespace.DatabaseName);
         }
+    }
+
+    [TestCase("w1-journal", false)]
+    [TestCase("majority-default-journal", false)]
+    [TestCase("majority-no-journal", false)]
+    [TestCase("majority-journal", true)]
+    public async Task Replica_set_safe_polling_requires_explicit_journaled_majority_writes(
+        string concern, bool supportsReplicaSet)
+    {
+        var database = OpenDatabase();
+        try
+        {
+            bool replicaSet = database.Client.Settings.ReplicaSetName is not null;
+            var writeConcern = concern switch
+            {
+                "w1-journal" => WriteConcern.W1.With(journal: true),
+                "majority-default-journal" => WriteConcern.WMajority,
+                "majority-no-journal" => WriteConcern.WMajority.With(journal: false),
+                "majority-journal" => WriteConcern.WMajority.With(journal: true),
+                _ => throw new ArgumentOutOfRangeException(nameof(concern))
+            };
+            var readConcern = replicaSet ? ReadConcern.Majority : ReadConcern.Local;
+            using var engine = new InspectableEngine(database, new MongoPersistenceOptions
+            {
+                EnableSafeCheckpointPolling = true,
+                DisableSnapshotSupport = true,
+                CommitReadPreference = ReadPreference.Primary,
+                CommitReadConcern = readConcern,
+                CommitWriteConcern = writeConcern
+            });
+            engine.Initialize();
+            engine.CommitSettings.ReadPreference.Should().Be(ReadPreference.Primary);
+            engine.CommitSettings.ReadConcern.Should().Be(readConcern);
+            engine.CommitSettings.WriteConcern.Should().Be(writeConcern);
+
+            var reader = (ISafeCheckpointPolling)engine;
+            bool supportsSafePolling = !replicaSet || supportsReplicaSet;
+            reader.SupportsSafeCheckpointPolling.Should().Be(supportsSafePolling);
+
+            // A legacy primary/local reader can see an acknowledged w:1 write without
+            // racing the secondaries to make it visible to a majority reader.
+            using var legacy = OpenEngine(database, enableSafePolling: false);
+            var appended = await Append(engine, "legacy-compatible", Target, useAsync: false);
+            appended.Should().NotBeNull("acknowledged writes remain available outside the safe read path");
+            long checkpoint = appended!.CheckpointToken;
+            legacy.GetFrom(0L).Select(c => c.CheckpointToken).Should().Equal(checkpoint);
+
+            foreach (bool useAsync in new[] { false, true })
+            {
+                if (supportsSafePolling)
+                {
+                    (await Poll(reader, 0, Target, useAsync)).Should().Equal(checkpoint);
+                }
+                else
+                {
+                    Func<Task> read = async () => { await Poll(reader, 0, Target, useAsync); };
+                    await read.Should().ThrowAsync<NotSupportedException>()
+                        .WithMessage("*journaled majority commit writes*");
+                }
+            }
+        }
+        finally
+        {
+            await database.Client.DropDatabaseAsync(database.DatabaseNamespace.DatabaseName);
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Public_pollers_resume_in_the_same_bucket_through_initialized_wireup(bool useAsync)
+    {
+        string connectionString = CreateTestConnectionString();
+        var database = new MongoPersistenceOptions().ConnectToDatabase(connectionString);
+        try
+        {
+            using (var writer = OpenEngine(database))
+            {
+                (await Append(writer, "first", Target, useAsync))!.CheckpointToken.Should().Be(1);
+                (await Append(writer, "other-bucket", "other", useAsync))!.CheckpointToken.Should().Be(2);
+                (await Append(writer, "hidden", Target, useAsync))!.CheckpointToken.Should().Be(3);
+                (await Append(writer, "later", Target, useAsync))!.CheckpointToken.Should().Be(4);
+            }
+
+            // The test projection persists progress after each successful delivery.
+            long saved = await PollOneThroughWireup(connectionString, after: 0, useAsync: useAsync);
+            saved.Should().Be(1L);
+            (await PollOneThroughWireup(connectionString, saved, useAsync)).Should().Be(4L);
+        }
+        finally
+        {
+            await database.Client.DropDatabaseAsync(database.DatabaseNamespace.DatabaseName);
+        }
+    }
+
+    private static async Task<long> PollOneThroughWireup(string connectionString, long after, bool useAsync)
+    {
+        using var store = Wireup.Init()
+            .HookIntoPipelineUsing(new HideStreamHook())
+            .UsingMongoPersistence(() => connectionString, new DocumentObjectSerializer(), new MongoPersistenceOptions
+            {
+                EnableSafeCheckpointPolling = true,
+                DisableSnapshotSupport = true
+            })
+            .InitializeStorageEngine()
+            .Build();
+
+        if (useAsync)
+        {
+            var delivered = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var observer = new LambdaAsyncObserver<ICommit>((commit, _) =>
+            {
+                delivered.TrySetResult(commit.CheckpointToken);
+                return Task.FromResult(false);
+            }, (error, _) =>
+            {
+                delivered.TrySetException(error);
+                return Task.CompletedTask;
+            });
+            using var client = new AsyncPollingClient(store.Advanced, observer);
+            client.Start(Target, after, requireSafePolling: true);
+            try
+            {
+                return await AwaitDelivery(delivered.Task, () => client.LastPollingError);
+            }
+            finally
+            {
+                await client.StopAsync();
+            }
+        }
+
+        var syncDelivery = new TaskCompletionSource<(long Checkpoint, Thread Worker)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        using var syncClient = new PollingClient2(store.Advanced, commit =>
+        {
+            syncDelivery.TrySetResult((commit.CheckpointToken, Thread.CurrentThread));
+            return PollingClient2.HandlingResult.Stop;
+        }, waitInterval: 10000);
+        syncClient.StartFromBucket(Target, after, requireSafePolling: true);
+        syncClient.PollNow();
+        var result = await AwaitDelivery(syncDelivery.Task, () => syncClient.LastPollingError);
+        result.Worker.Join(Timeout).Should().BeTrue("the stopped reader must release its cursor before the store is disposed");
+        return result.Checkpoint;
+    }
+
+    private static async Task<T> AwaitDelivery<T>(Task<T> delivered, Func<string?> getPollingError)
+    {
+        if (await Task.WhenAny(delivered, Task.Delay(Timeout)) != delivered)
+            throw new TimeoutException($"The polling client did not deliver a commit. {getPollingError()}");
+        return await delivered;
+    }
+
+    private sealed class HideStreamHook : PipelineHookBase
+    {
+        public override ICommit? SelectCommit(ICommit committed) =>
+            committed.StreamId == "hidden" ? null : committed;
     }
 
     [Test]
