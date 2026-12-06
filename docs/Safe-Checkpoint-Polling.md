@@ -6,8 +6,18 @@ Use the same opt-in for standalone MongoDB and replica sets:
 var options = new MongoPersistenceOptions { EnableSafeCheckpointPolling = true };
 ```
 
-Pass these options before building the engine, then start the NEventStore poller
-with `requireSafePolling: true`. Save the commit's original checkpoint only after
+With the public MongoDB wireup, initialize storage before building the store.
+This is when the engine discovers the topology and enables safe polling:
+
+```csharp
+using var store = Wireup.Init()
+    .UsingMongoPersistence(() => connectionString, new DocumentObjectSerializer(), options)
+    .InitializeStorageEngine()
+    .Build();
+```
+
+Pass `store.Advanced` to the NEventStore poller and start it with
+`requireSafePolling: true`. Save the commit's original checkpoint only after
 handling the commit successfully.
 
 The engine discovers the topology during ordinary index initialization, without
