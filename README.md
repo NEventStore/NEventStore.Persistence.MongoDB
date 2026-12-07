@@ -37,6 +37,27 @@ Information
 
 ChangeLog can be found [here](Changelog.md)
 
+## Install the consumer skill
+
+Run the command from your application project. It installs agent instructions.
+Install the `NEventStore.Persistence.MongoDB` library separately through NuGet.
+Select `neventstore-persistence-mongodb` for application setup, safe polling, and
+upgrades.
+
+**Latest stable.** Use `master`, the stable release branch, once 14.0.0 has been
+merged there with the skill.
+
+```sh
+npx skills add "NEventStore/NEventStore.Persistence.MongoDB#master" --skill "neventstore-persistence-mongodb"
+```
+
+**Pin to library 14.0.0.** Use this command after the `14.0.0` tag containing
+the skill is published.
+
+```sh
+npx skills add "NEventStore/NEventStore.Persistence.MongoDB#14.0.0" --skill "neventstore-persistence-mongodb"
+```
+
 ## How to Build (locally)
 
 - clone the repository with:
