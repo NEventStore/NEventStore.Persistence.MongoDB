@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Breaking Changes
+
+- With `DisableSnapshotSupport = true`, `GetSnapshot` and `GetSnapshotAsync` now return `null` instead of throwing `NotSupportedException`. They do not query MongoDB, even if a snapshot exists, so consumers such as NEventStore.Domain can replay the full stream. Code that caught the exception should handle the null result instead. Enabled reads, snapshot writes, and snapshot candidate enumeration are unchanged. [#122](https://github.com/NEventStore/NEventStore.Persistence.MongoDB/issues/122)
+
 ## 14.0.0
 
 - Updated NEventStore 10.3.0
