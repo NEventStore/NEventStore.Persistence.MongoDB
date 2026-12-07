@@ -351,7 +351,13 @@ namespace NEventStore.Persistence.MongoDB
         /// <inheritdoc/>
         public Task<ISnapshot?> GetSnapshotAsync(string bucketId, string streamId, int maxRevision, CancellationToken cancellationToken = default)
         {
-            CheckIfSnapshotEnabled();
+            // Callers replay from the beginning when there is no snapshot. Ignore stored snapshots
+            // when disabled, without accessing MongoDB or changing the snapshot write contract.
+            if (_options.DisableSnapshotSupport)
+            {
+                return Task.FromResult<ISnapshot?>(null);
+            }
+
 
             MongoPersistenceEngineLogMessages.GettingRevision(Logger, streamId, maxRevision);
 

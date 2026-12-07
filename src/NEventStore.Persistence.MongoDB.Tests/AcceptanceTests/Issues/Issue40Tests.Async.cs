@@ -110,9 +110,9 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests.Issues.Async
 #if MSTEST
     [TestClass]
 #endif
-    public class Issue40_calling_GetSnapshot_function_when_snapshot_disabled_throws : PersistenceEngineConcern
+    public class Issue40_calling_GetSnapshot_function_when_snapshot_disabled : PersistenceEngineConcern
     {
-        public Issue40_calling_GetSnapshot_function_when_snapshot_disabled_throws()
+        public Issue40_calling_GetSnapshot_function_when_snapshot_disabled()
         {
             var options = new MongoPersistenceOptions
             {
@@ -134,21 +134,20 @@ namespace NEventStore.Persistence.MongoDB.Tests.AcceptanceTests.Issues.Async
         {
         }
 
-        private Exception? _ex;
+        private ISnapshot? _snapshot;
 
         protected override async Task BecauseAsync()
         {
             var streamId = Guid.NewGuid().ToString();
-            CommitAttempt attempt = streamId.BuildAttempt();
             await Persistence.CommitAsync(streamId.BuildAttempt()).ConfigureAwait(false);
 
-            _ex = await Catch.ExceptionAsync(() => Persistence.GetSnapshotAsync(streamId, 1)).ConfigureAwait(false);
+            _snapshot = await Persistence.GetSnapshotAsync(streamId, 1).ConfigureAwait(false);
         }
 
         [Fact]
-        public void Exception_was_thrown()
+        public void No_snapshot_is_returned()
         {
-            _ex.Should().BeOfType<NotSupportedException>();
+            _snapshot.Should().BeNull();
         }
     }
 

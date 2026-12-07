@@ -838,7 +838,13 @@ namespace NEventStore.Persistence.MongoDB
         /// <inheritdoc/>
         public virtual ISnapshot? GetSnapshot(string bucketId, string streamId, int maxRevision)
         {
-            CheckIfSnapshotEnabled();
+            // Callers replay from the beginning when there is no snapshot. Ignore stored snapshots
+            // when disabled, without accessing MongoDB or changing the snapshot write contract.
+            if (_options.DisableSnapshotSupport)
+            {
+                return null;
+            }
+
 
             MongoPersistenceEngineLogMessages.GettingRevision(Logger, streamId, maxRevision);
 

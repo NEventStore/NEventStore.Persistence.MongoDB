@@ -206,9 +206,9 @@ namespace NEventStore.Persistence.MongoDB
         /// this options allows you to save the extra insert to insert Stream Heads.
         /// </summary>
         /// <remarks>
-        /// If you disable Stream Heads, you are not able to ask
-        /// for stream that need to be snapshotted. Basically you should set
-        /// this to true if you not use NEventStore snapshot functionalities.
+        /// When disabled, snapshot reads return null without consulting MongoDB, even for an
+        /// existing snapshot, so callers can replay the full stream. Adding snapshots and
+        /// enumerating streams that need snapshots are still unsupported.
         /// </remarks>
         public Boolean DisableSnapshotSupport { get; set; }
 
