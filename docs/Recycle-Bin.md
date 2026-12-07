@@ -37,10 +37,11 @@ does not find those new documents. Raw BSON consumers must also account for the
 new identity fields. Upgrade recycle-bin readers before creating new-format
 deleted data; this is not unrestricted mixed-version compatibility.
 
-All existing unique indexes and checkpoint-based cleanup remain unchanged.
-`EmptyRecycleBin` and its async equivalent remove recycled commits older than the
-greatest stored checkpoint, retaining that checkpoint if it belongs to a recycled
-commit.
+All existing unique indexes remain in place. In 14.0.0, `EmptyRecycleBin` and
+`EmptyRecycleBinAsync` compact recycled commits strictly below the greatest stored
+checkpoint, retaining an internal marker to prevent checkpoint reuse. Pause cleanup
+during mixed-version deployments and [upgrade recycle-bin readers and cleanup jobs
+before resuming](../.agents/skills/neventstore-persistence-mongodb/references/upgrade-14.md#upgrade-recycle-bin-readers-before-resuming-cleanup).
 
 ## Recycle lookup index and deployment
 
@@ -71,12 +72,12 @@ maintenance window. The account running `Initialize()` still needs index-creatio
 permission; pre-creation moves build work out of startup. Resolve any conflicting definition under
 this new name explicitly; do not drop existing unique indexes to force startup.
 
-Only recycled documents have entries, including legacy records whose original
-ID is absent; live commits do not add entries. Recycling adds index writes and
-recycle-bin cleanup removes entries, with storage proportional to retained
-recycled data. This trades build/write/storage cost for selective original-ID
-reads. It does not isolate a bucket or deletion lifetime, remove FETCH checks for
-legacy records, or guarantee constant cost for a long requested history.
+Only recycle-bin records have entries, including legacy records whose original
+ID is absent. Cleanup removes the original identity and retains an index entry
+for each checkpoint marker. This trades build/write/storage cost for selective
+original-ID reads. It does not isolate a bucket or deletion lifetime, remove
+FETCH checks for legacy records, or guarantee constant cost for a long requested
+history.
 
 Regression tests explain the actual sync/async driver queries over mixed
 legacy/new records, multiple original buckets and deletion attempts, unrelated
@@ -106,8 +107,8 @@ also be excluded during this window. Reconcile remaining live commits, stream
 heads and snapshots before allowing recreation. Default head/snapshot writes are
 unacknowledged, so successful return alone is not a verified cleanup barrier;
 use acknowledged metadata settings and verify the resulting state when this
-guarantee is required. Overriding commit writes to be unacknowledged also removes
-the acknowledged-recycling guarantee.
+guarantee is required. Starting in 14.0.0, engine construction rejects unacknowledged
+commit writes.
 
 This change fixes recycle-key collisions and cleanup ordering. It does not add
 transactions, writer fencing, atomic stream lifecycle operations, or stronger
